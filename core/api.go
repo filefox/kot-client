@@ -134,6 +134,8 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/endpoints/", s.handleEndpointItem)
 	mux.HandleFunc("/api/uri/import", s.handleURIImport)
 	mux.HandleFunc("/api/uri/export/", s.handleURIExport)
+	mux.HandleFunc("/api/cf/import", s.handleCFImport)
+	mux.HandleFunc("/api/cf/export", s.handleCFExport)
 
 	mux.HandleFunc("/api/tools/generate", s.handleGenerate)
 	mux.HandleFunc("/api/tools/interfaces", s.handleInterfaces)
@@ -248,6 +250,7 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			"cf_enabled":         kc.XHTTP.CFDynamic.IsEnabled(),
 			"cf_domain_count":    len(cfDomains),
 			"cf_preferred_count": len(kc.XHTTP.CFDynamic.PreferredIPs),
+			"cf_origin_port":     kc.XHTTP.CFDynamic.OriginPort,
 			"cf_auto_select":     kc.XHTTP.CFDynamic.AutoSelectIP == nil || *kc.XHTTP.CFDynamic.AutoSelectIP,
 		},
 		"endpoints": kc.Endpoints,
@@ -646,10 +649,20 @@ func (s *ControlServer) handleURIImport(w http.ResponseWriter, r *http.Request) 
 		existing[ep.Name] = true
 	}
 	added := 0
+	cfOverrides := make([]CFOverride, 0)
 	var errs []string
 	for _, line := range strings.Split(body.URIs, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(line), "kot-cf://") {
+			ov, err := ParseKotCFURI(line)
+			if err != nil {
+				errs = append(errs, err.Error())
+				continue
+			}
+			cfOverrides = append(cfOverrides, ov)
 			continue
 		}
 		ep, err := ParseKotURI(line)
@@ -666,8 +679,11 @@ func (s *ControlServer) handleURIImport(w http.ResponseWriter, r *http.Request) 
 		kc.Endpoints = append(kc.Endpoints, ep)
 		added++
 	}
-	if added == 0 {
-		msg := "未解析到有效 kot:// 链接"
+	if len(cfOverrides) > 0 {
+		ApplyCFOverridesToXHTTP(&kc.XHTTP, cfOverrides, false, nil)
+	}
+	if added == 0 && len(cfOverrides) == 0 {
+		msg := "未解析到有效 kot:// 或 kot-cf:// 链接"
 		if len(errs) > 0 {
 			msg += ": " + errs[0]
 		}
@@ -678,7 +694,123 @@ func (s *ControlServer) handleURIImport(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "added": added, "errors": errs})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "added": added, "cf_added": len(cfOverrides), "errors": errs})
+}
+
+func (s *ControlServer) handleCFImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Text          string   `json:"text"`
+		Replace       bool     `json:"replace"`
+		EndpointIndex *int     `json:"endpoint_index"`
+		PreferredIPs  []string `json:"preferred_ips"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var overrides []CFOverride
+	var errs []string
+	for _, line := range strings.Split(body.Text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		ov, err := ParseKotCFURI(line)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		overrides = append(overrides, ov)
+	}
+	if len(overrides) == 0 {
+		msg := "未解析到有效 kot-cf:// 链接"
+		if len(errs) > 0 {
+			msg += ": " + errs[0]
+		}
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	kc, _ := s.KotConfig()
+	if body.EndpointIndex != nil && *body.EndpointIndex >= 0 {
+		idx := *body.EndpointIndex
+		if idx >= len(kc.Endpoints) {
+			writeErr(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		if kc.Endpoints[idx].XHTTP == nil {
+			kc.Endpoints[idx].XHTTP = &XHTTPTransportConf{}
+		}
+		ApplyCFOverridesToXHTTP(kc.Endpoints[idx].XHTTP, overrides, body.Replace, body.PreferredIPs)
+	} else {
+		ApplyCFOverridesToXHTTP(&kc.XHTTP, overrides, body.Replace, body.PreferredIPs)
+	}
+	if _, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"added":   len(overrides),
+		"errors":  errs,
+		"domains": len(kc.XHTTP.CFDynamic.ResolvedDomains()),
+	})
+}
+
+func (s *ControlServer) handleCFExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	kc, _ := s.KotConfig()
+	xhttpCfg := kc.XHTTP
+	labelPrefix := ""
+	if idxStr := strings.TrimSpace(r.URL.Query().Get("index")); idxStr != "" {
+		idx, err := strconv.Atoi(idxStr)
+		if err != nil || idx < 0 || idx >= len(kc.Endpoints) {
+			writeErr(w, http.StatusBadRequest, "invalid endpoint index")
+			return
+		}
+		if kc.Endpoints[idx].XHTTP != nil {
+			xhttpCfg = *kc.Endpoints[idx].XHTTP
+		} else {
+			xhttpCfg = XHTTPTransportConf{}
+		}
+		labelPrefix = kc.Endpoints[idx].Name
+	}
+	resolved := xhttpCfg.CFDynamic.ResolvedDomains()
+	if len(resolved) == 0 {
+		writeErr(w, http.StatusNotFound, "当前未配置 Cloudflare 泛域名")
+		return
+	}
+	uris := make([]string, 0, len(resolved))
+	for _, d := range resolved {
+		ov := CFOverride{
+			Name:               labelPrefix,
+			Domain:             d.Domain,
+			AuthToken:          d.AuthToken,
+			AuthHeader:         d.AuthHeader,
+			HostFormat:         d.HostFormat,
+			OriginPort:         d.OriginPort,
+			Path:               xhttpCfg.Path,
+			PreferredIPs:       d.PreferredIPs,
+			AutoSelectIP:       d.AutoSelectIP,
+			InsecureSkipVerify: xhttpCfg.InsecureSkipVerify,
+		}
+		if xhttpCfg.PlainHTTP {
+			t := true
+			ov.PlainHTTP = &t
+		}
+		uris = append(uris, FormatKotCFURI(ov))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"uris": uris,
+		"text": strings.Join(uris, "\n"),
+	})
 }
 
 func (s *ControlServer) handleURIExport(w http.ResponseWriter, r *http.Request) {

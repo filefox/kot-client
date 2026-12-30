@@ -314,7 +314,8 @@ input[type="file"] { width: 100%; padding: 7px; border: 1px dashed var(--border-
 .score-bar { height: 4px; border-radius: 999px; background: var(--border); margin-top: 7px; overflow: hidden; }
 .score-bar i { display: block; height: 100%; background: var(--primary); }
 
-.cf-domain-add { display: grid; grid-template-columns: 1.2fr 1fr 1.2fr auto; gap: 8px; align-items: center; }
+.cf-domain-add { display: grid; grid-template-columns: 1.15fr 0.95fr 0.55fr 1.1fr auto; gap: 8px; align-items: center; }
+@media (max-width: 780px) { .cf-domain-add { grid-template-columns: 1fr 1fr; } }
 .probe-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 
 .card-desc { margin: 4px 0 0; font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }

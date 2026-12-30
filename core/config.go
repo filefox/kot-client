@@ -177,6 +177,7 @@ type XHTTPCloudflareDomain struct {
 	AuthToken    string   `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
 	AuthHeader   string   `yaml:"auth_header,omitempty" json:"auth_header,omitempty"`
 	HostFormat   string   `yaml:"host_format,omitempty" json:"host_format,omitempty"`
+	OriginPort   uint16   `yaml:"origin_port,omitempty" json:"origin_port,omitempty"`
 	PreferredIPs []string `yaml:"preferred_ips,omitempty" json:"preferred_ips,omitempty"`
 	AutoSelectIP *bool    `yaml:"auto_select_ip,omitempty" json:"auto_select_ip,omitempty"`
 }
@@ -204,6 +205,7 @@ type XHTTPCloudflareConfig struct {
 	AuthToken    string                  `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
 	AuthHeader   string                  `yaml:"auth_header,omitempty" json:"auth_header,omitempty"`
 	HostFormat   string                  `yaml:"host_format,omitempty" json:"host_format,omitempty"`
+	OriginPort   uint16                  `yaml:"origin_port,omitempty" json:"origin_port,omitempty"`
 	PreferredIPs []string                `yaml:"preferred_ips,omitempty" json:"preferred_ips,omitempty"`
 	AutoSelectIP *bool                   `yaml:"auto_select_ip,omitempty" json:"auto_select_ip,omitempty"`
 	Domains      []XHTTPCloudflareDomain `yaml:"domains,omitempty" json:"domains,omitempty"`
@@ -221,6 +223,7 @@ func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
 			AuthToken:    strings.TrimSpace(x.AuthToken),
 			AuthHeader:   strings.TrimSpace(x.AuthHeader),
 			HostFormat:   strings.ToLower(strings.TrimSpace(x.HostFormat)),
+			OriginPort:   x.OriginPort,
 			PreferredIPs: normalizePreferredIPList(x.PreferredIPs),
 			AutoSelectIP: x.AutoSelectIP,
 		})
@@ -242,6 +245,10 @@ func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
 		if fm == "" {
 			fm = strings.ToLower(strings.TrimSpace(x.HostFormat))
 		}
+		origPort := entry.OriginPort
+		if origPort == 0 {
+			origPort = x.OriginPort
+		}
 		prefs := normalizePreferredIPList(entry.PreferredIPs)
 		if len(prefs) == 0 && len(x.PreferredIPs) > 0 {
 			prefs = normalizePreferredIPList(x.PreferredIPs)
@@ -255,6 +262,7 @@ func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
 			AuthToken:    tok,
 			AuthHeader:   hdr,
 			HostFormat:   fm,
+			OriginPort:   origPort,
 			PreferredIPs: prefs,
 			AutoSelectIP: autoSel,
 		})

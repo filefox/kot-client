@@ -565,6 +565,9 @@
         $("cf-auth-token").value = cf.auth_token || "";
         $("cf-auth-header").value = cf.auth_header || "";
         $("cf-host-format").value = cf.host_format || "masked";
+        $("cf-origin-port").value = cf.origin_port || "";
+        $("cf-plain-http").checked = !!kotCfg.xhttp?.plain_http;
+        $("cf-insecure-tls").checked = kotCfg.xhttp?.insecure_skip_verify !== false;
         $("cf-preferred-ips").value = (cf.preferred_ips || []).join("\n");
         cfDomains = (cf.domains || []).map((x) => typeof x === "string" ? { domain: x } : Object.assign({}, x));
         renderCFDomains();
@@ -789,12 +792,13 @@
   function renderCFDomains() {
     const tb = $("cf-domains-body");
     if (!cfDomains.length) {
-      tb.innerHTML = `<tr><td colspan="4" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr>`;
+      tb.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr>`;
       return;
     }
     tb.innerHTML = cfDomains.map((d, i) => `<tr>
       <td class="mono"><strong>${esc(d.domain)}</strong></td>
       <td class="muted mono">${d.auth_token ? "独立密钥" : "继承全局"}</td>
+      <td class="muted mono">${d.origin_port ? d.origin_port : "默认"}</td>
       <td class="muted mono">${d.preferred_ips?.length ? esc(d.preferred_ips.join(", ")) : "继承全局"}</td>
       <td style="text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-del-cfd="${i}">删除</button></td>
     </tr>`).join("");
@@ -804,16 +808,44 @@
     try { const g = await api("/api/tools/generate"); $("cf-auth-token").value = g.psk; $("cf-auth-token").type = "text"; }
     catch (e) { toast(e.message, "err"); }
   };
+  const closeCFURI = () => $("cf-uri-modal").classList.add("hidden");
+  $("btn-cf-import-uri").onclick = () => { $("cf-uri-modal").classList.remove("hidden"); $("cf-uri-text").focus(); };
+  $("cf-uri-close").onclick = closeCFURI;
+  $("cf-uri-cancel").onclick = closeCFURI;
+  $("cf-uri-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const prefs = $("cf-uri-prefs").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+    try {
+      const r = await api("/api/cf/import", {
+        method: "POST",
+        body: { text: $("cf-uri-text").value, replace: $("cf-uri-replace").checked, preferred_ips: prefs },
+      });
+      closeCFURI();
+      $("cf-uri-text").value = "";
+      $("cf-uri-prefs").value = "";
+      toast(`已导入 ${r.added} 条 kot-cf:// 配置（当前共 ${r.domains} 个泛域名）`);
+      loadConfig(); refreshStatus();
+    } catch (err) { toast(err.message, "err"); }
+  };
+  $("btn-cf-export-uri").onclick = async () => {
+    try {
+      const r = await api("/api/cf/export");
+      try { await navigator.clipboard.writeText(r.text); toast(`已复制 ${r.uris.length} 条 kot-cf:// 链接`); }
+      catch { prompt("复制以下 kot-cf:// 链接：", r.text); }
+    } catch (err) { toast(err.message, "err"); }
+  };
   $("btn-cf-add-domain").onclick = () => {
     const dom = $("cf-add-domain").value.trim().replace(/^\*\./, "").replace(/\.$/, "");
     if (!dom) return toast("请输入泛域名", "err");
     const entry = { domain: dom };
     const tok = $("cf-add-token").value.trim();
     if (tok) entry.auth_token = tok;
+    const port = intOrZero($("cf-add-port").value);
+    if (port >= 1 && port <= 65535) entry.origin_port = port;
     const prefs = $("cf-add-prefs").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
     if (prefs.length) entry.preferred_ips = prefs;
     cfDomains.push(entry);
-    $("cf-add-domain").value = ""; $("cf-add-token").value = ""; $("cf-add-prefs").value = "";
+    $("cf-add-domain").value = ""; $("cf-add-token").value = ""; $("cf-add-port").value = ""; $("cf-add-prefs").value = "";
     renderCFDomains();
   };
   $("btn-cf-bulk-toggle").onclick = () => $("cf-bulk-box").classList.toggle("hidden");
@@ -847,9 +879,12 @@
   async function saveCFConfig(restart) {
     if (!kotCfg) await loadConfig();
     const prefs = $("cf-preferred-ips").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+    const originPort = intOrZero($("cf-origin-port").value);
     const next = Object.assign({}, kotCfg, {
       xhttp: Object.assign({}, kotCfg.xhttp || {}, {
         path: $("cf-xhttp-path").value.trim(),
+        plain_http: $("cf-plain-http").checked,
+        insecure_skip_verify: $("cf-insecure-tls").checked,
         cf_dynamic: {
           enabled: $("cf-enabled").checked,
           auto_select_ip: $("cf-auto-select").checked,
@@ -857,6 +892,7 @@
           auth_token: $("cf-auth-token").value.trim(),
           auth_header: $("cf-auth-header").value.trim(),
           host_format: $("cf-host-format").value,
+          origin_port: originPort >= 1 && originPort <= 65535 ? originPort : 0,
           preferred_ips: prefs,
           domains: cfDomains,
         },
@@ -896,6 +932,7 @@
     $("node-cf-mode").value = ncf?.enabled === true ? "on" : (ncf?.enabled === false ? "off" : "inherit");
     $("node-cf-domain").value = ncf?.domain || "";
     $("node-cf-token").value = ncf?.auth_token || "";
+    $("node-cf-port").value = ncf?.origin_port || "";
     $("node-cf-prefs").value = (ncf?.preferred_ips || []).join(", ");
     $("node-modal").classList.remove("hidden");
   }
@@ -930,14 +967,16 @@
     const cfMode = $("node-cf-mode").value;
     const cfDom = $("node-cf-domain").value.trim();
     const cfTok = $("node-cf-token").value.trim();
+    const cfPort = intOrZero($("node-cf-port").value);
     const cfPrefs = $("node-cf-prefs").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
-    if (xPath || cfMode !== "inherit" || cfDom || cfTok || cfPrefs.length) {
+    if (xPath || cfMode !== "inherit" || cfDom || cfTok || cfPort > 0 || cfPrefs.length) {
       const xo = Object.assign({}, base.xhttp || {});
       if (xPath) xo.path = xPath; else delete xo.path;
       const co = Object.assign({}, xo.cf_dynamic || {});
       if (cfMode === "on") co.enabled = true; else if (cfMode === "off") co.enabled = false; else delete co.enabled;
       if (cfDom) co.domain = cfDom; else delete co.domain;
       if (cfTok) co.auth_token = cfTok; else delete co.auth_token;
+      if (cfPort >= 1 && cfPort <= 65535) co.origin_port = cfPort; else delete co.origin_port;
       if (cfPrefs.length) co.preferred_ips = cfPrefs; else delete co.preferred_ips;
       if (Object.keys(co).length) xo.cf_dynamic = co; else delete xo.cf_dynamic;
       ep.xhttp = xo;
@@ -953,7 +992,7 @@
     catch (e) { toast(e.message, "err"); }
   }
 
-  // Import kot:// modal
+  // Import kot:// / kot-cf:// modal
   const closeURI = () => $("uri-modal").classList.add("hidden");
   $("btn-import-uri").onclick = () => $("uri-modal").classList.remove("hidden");
   $("uri-close").onclick = closeURI;
@@ -962,7 +1001,11 @@
     e.preventDefault();
     try {
       const r = await api("/api/uri/import", { method: "POST", body: { uris: $("uri-text").value } });
-      closeURI(); $("uri-text").value = ""; toast(`已导入 ${r.added} 个节点`); loadConfig(); refreshStatus();
+      closeURI(); $("uri-text").value = "";
+      const parts = [];
+      if (r.added) parts.push(`${r.added} 个节点`);
+      if (r.cf_added) parts.push(`${r.cf_added} 条 kot-cf:// 配置`);
+      toast(`已导入 ${parts.join(" + ") || "完成"}`); loadConfig(); refreshStatus();
     } catch (err) { toast(err.message, "err"); }
   };
 

@@ -535,7 +535,11 @@
           <div class="card">
             <div class="card-head">
               <h3>Cloudflare 泛域名动态回源（Tier-3 XHTTP）</h3>
-              <span class="pill" id="cf-status-pill">未启用</span>
+              <div class="head-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-import-uri">导入 kot-cf://</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-cf-export-uri">导出 kot-cf://</button>
+                <span class="pill" id="cf-status-pill">未启用</span>
+              </div>
             </div>
             <div class="form-grid">
               <label class="field">
@@ -568,9 +572,20 @@
               <label class="field">
                 <span>子域编码格式 (host_format)</span>
                 <select id="cf-host-format">
-                  <option value="masked">masked（默认，8位混淆十六进制）</option>
-                  <option value="dashed">dashed（a-b-c-d 明文）</option>
+                  <option value="masked">masked（默认，8/12位混淆十六进制）</option>
+                  <option value="dashed">dashed（a-b-c-d[-port] 明文）</option>
                 </select>
+              </label>
+              <label class="field">
+                <span>动态回源端口 (origin_port，0=Worker默认)</span>
+                <input type="number" id="cf-origin-port" class="mono" min="0" max="65535" placeholder="0 或 1-65535（如 8080 / 8443）">
+              </label>
+              <label class="field">
+                <span>传输协议选项</span>
+                <div class="switches-row" style="padding-top:2px">
+                  <label class="toggle-inline"><input type="checkbox" id="cf-plain-http"><span>plain_http (明文回源)</span></label>
+                  <label class="toggle-inline"><input type="checkbox" id="cf-insecure-tls" checked><span>跳过 TLS 校验</span></label>
+                </div>
               </label>
               <label class="field full">
                 <span>优选 CF 域名 / IP 列表（每行或逗号分隔）</span>
@@ -589,6 +604,7 @@
                 <div class="cf-domain-add">
                   <input type="text" id="cf-add-domain" class="mono" placeholder="acct1.example.com">
                   <input type="password" id="cf-add-token" class="mono" placeholder="独立 auth_token（可留空）">
+                  <input type="number" id="cf-add-port" class="mono" min="0" max="65535" placeholder="端口(可选)">
                   <input type="text" id="cf-add-prefs" class="mono" placeholder="独立优选 IP（逗号分隔）">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-add-domain">添加</button>
                 </div>
@@ -600,8 +616,8 @@
                 </div>
                 <div class="table-wrap" style="margin-top:8px">
                   <table class="table">
-                    <thead><tr><th>泛域名</th><th>密钥</th><th>优选 IP 覆写</th><th style="text-align:right">操作</th></tr></thead>
-                    <tbody id="cf-domains-body"><tr><td colspan="4" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr></tbody>
+                    <thead><tr><th>泛域名</th><th>密钥</th><th>回源端口</th><th>优选 IP 覆写</th><th style="text-align:right">操作</th></tr></thead>
+                    <tbody id="cf-domains-body"><tr><td colspan="5" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr></tbody>
                   </table>
                 </div>
               </div>
@@ -712,7 +728,8 @@
             </label>
             <label class="field"><span>独立 CF 泛域名</span><input type="text" id="node-cf-domain" class="mono" placeholder="edge.example.com"></label>
             <label class="field"><span>独立 CF Token</span><input type="password" id="node-cf-token" class="mono" placeholder="继承全局"></label>
-            <label class="field full"><span>独立优选 CF IP / 域名（逗号分隔）</span><input type="text" id="node-cf-prefs" class="mono" placeholder="104.16.132.229, saas.sin.fan"></label>
+            <label class="field"><span>独立 origin_port</span><input type="number" id="node-cf-port" class="mono" min="0" max="65535" placeholder="继承全局"></label>
+            <label class="field"><span>独立优选 CF IP / 域名（逗号分隔）</span><input type="text" id="node-cf-prefs" class="mono" placeholder="104.16.132.229, saas.sin.fan"></label>
           </div>
         </details>
 
@@ -724,18 +741,43 @@
     </div>
   </div>
 
-  <!-- MODAL: IMPORT kot:// URI -->
+  <!-- MODAL: IMPORT kot:// / kot-cf:// URI -->
   <div class="modal-backdrop hidden" id="uri-modal">
     <div class="modal">
-      <div class="modal-head"><h3>导入 kot:// 分享链接</h3><button class="icon-btn" id="uri-close">&times;</button></div>
+      <div class="modal-head"><h3>导入 kot:// / kot-cf:// 链接</h3><button class="icon-btn" id="uri-close">&times;</button></div>
       <form id="uri-form" class="form-grid">
         <label class="field full">
-          <span>粘贴一条或多条 kot:// 链接（每行一条）</span>
-          <textarea id="uri-text" class="code-editor small" placeholder="kot://PSK@example.com:443?ports=40443#jp-node"></textarea>
+          <span>粘贴一条或多条 kot:// 节点链接或 kot-cf:// CF 覆写链接（每行一条）</span>
+          <textarea id="uri-text" class="code-editor small" placeholder="kot://PSK@example.com:443?ports=40443#jp-node&#10;kot-cf://TOKEN@edge.example.com?port=8080#cf-worker"></textarea>
         </label>
         <div class="modal-foot full">
           <button type="button" class="btn btn-ghost" id="uri-cancel">取消</button>
           <button type="submit" class="btn btn-primary">导入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: kot-cf:// QUICK IMPORT/EXPORT -->
+  <div class="modal-backdrop hidden" id="cf-uri-modal">
+    <div class="modal">
+      <div class="modal-head"><h3>快速导入 kot-cf://（Cloudflare 泛域名）</h3><button class="icon-btn" id="cf-uri-close">&times;</button></div>
+      <form id="cf-uri-form" class="form-grid">
+        <label class="field full">
+          <span>粘贴一条或多条由 cf-worker-deploy 生成的 kot-cf:// 链接（支持多域名防 429 自动故障转移）</span>
+          <textarea id="cf-uri-text" class="code-editor small" placeholder="kot-cf://AUTH_TOKEN@edge.example.com?hdr=X-Client-Signature&fmt=masked&port=8080&ips=104.16.132.229"></textarea>
+        </label>
+        <label class="field">
+          <span>优选 CF IP 覆写（可选，逗号分隔）</span>
+          <input type="text" id="cf-uri-prefs" class="mono" placeholder="留空使用链接内 ips">
+        </label>
+        <label class="toggle-inline field" style="justify-content:center;flex-direction:row">
+          <input type="checkbox" id="cf-uri-replace">
+          <span>替换现有全部泛域名（否则合并）</span>
+        </label>
+        <div class="modal-foot full">
+          <button type="button" class="btn btn-ghost" id="cf-uri-cancel">取消</button>
+          <button type="submit" class="btn btn-primary">导入并热重载</button>
         </div>
       </form>
     </div>

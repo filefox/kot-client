@@ -334,3 +334,69 @@ func TestRemoteClashURLImportAndSubscriptionUpdate(t *testing.T) {
 		t.Fatalf("expected updated=1, got %+v", updRes)
 	}
 }
+
+func TestKotCFURIRoundTripAndAPI(t *testing.T) {
+	raw := "kot-cf://secretTok123@edge.example.com?hdr=X-App-Sig&fmt=dashed&port=8443&path=/assets/sync&ips=104.16.132.229,172.64.155.209&auto_ip=false&plain=true&insecure=false#cf-main"
+	ov, err := ParseKotCFURI(raw)
+	if err != nil {
+		t.Fatalf("ParseKotCFURI failed: %v", err)
+	}
+	if ov.Domain != "edge.example.com" || ov.AuthToken != "secretTok123" || ov.AuthHeader != "X-App-Sig" || ov.HostFormat != "dashed" || ov.OriginPort != 8443 || ov.Path != "/assets/sync" {
+		t.Fatalf("unexpected parsed override: %+v", ov)
+	}
+	if ov.PlainHTTP == nil || !*ov.PlainHTTP || ov.AutoSelectIP == nil || *ov.AutoSelectIP || ov.InsecureSkipVerify == nil || *ov.InsecureSkipVerify {
+		t.Fatalf("unexpected bool overrides: %+v", ov)
+	}
+	formatted := FormatKotCFURI(ov)
+	ov2, err := ParseKotCFURI(formatted)
+	if err != nil || ov2.Domain != ov.Domain || ov2.OriginPort != ov.OriginPort || ov2.AuthToken != ov.AuthToken || ov2.Path != ov.Path {
+		t.Fatalf("round-trip mismatch: %q -> %+v (err=%v)", formatted, ov2, err)
+	}
+
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	h := srv.routes()
+
+	// Import single kot-cf:// URI
+	impBody, _ := json.Marshal(map[string]any{"text": raw, "replace": true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/cf/import", bytes.NewReader(impBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cf/import failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	kc, _ := srv.KotConfig()
+	if !kc.XHTTP.CFDynamic.IsEnabled() || kc.XHTTP.CFDynamic.OriginPort != 8443 || !kc.XHTTP.PlainHTTP {
+		t.Fatalf("unexpected global XHTTP after cf import: %+v", kc.XHTTP)
+	}
+
+	// Merge a second domain via /api/cf/import -> should promote to domains[] pool
+	raw2 := "kot-cf://tok2@edge2.example.com?port=9443"
+	imp2, _ := json.Marshal(map[string]any{"text": raw2, "replace": false})
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/cf/import", bytes.NewReader(imp2)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("merge /api/cf/import failed (%d): %s", rec2.Code, rec2.Body.String())
+	}
+	kc, _ = srv.KotConfig()
+	if len(kc.XHTTP.CFDynamic.ResolvedDomains()) != 2 {
+		t.Fatalf("expected 2 resolved CF domains after merge, got %+v", kc.XHTTP.CFDynamic.ResolvedDomains())
+	}
+
+	// Export via GET /api/cf/export
+	expRec := httptest.NewRecorder()
+	h.ServeHTTP(expRec, httptest.NewRequest(http.MethodGet, "/api/cf/export", nil))
+	if expRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/cf/export failed (%d): %s", expRec.Code, expRec.Body.String())
+	}
+	var expRes struct {
+		URIs []string `json:"uris"`
+	}
+	if err := json.Unmarshal(expRec.Body.Bytes(), &expRes); err != nil || len(expRes.URIs) != 2 {
+		t.Fatalf("unexpected export response: %s (err=%v)", expRec.Body.String(), err)
+	}
+}

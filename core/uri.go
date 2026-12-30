@@ -280,3 +280,272 @@ func FormatKotURI(ep EndpointConfig, global KotConfig) (string, error) {
 	}
 	return u.String(), nil
 }
+
+const defaultCFAuthHeader = "X-Client-Signature"
+
+// CFOverride mirrors kot v3.0.0-demo (6f038fa) kot-cf:// quick-override links
+// for Tier-3 XHTTP Cloudflare wildcard dynamic origin routing (xhttp.cf_dynamic).
+type CFOverride struct {
+	Name               string   `json:"name,omitempty"`
+	Domain             string   `json:"domain"`
+	AuthToken          string   `json:"auth_token"`
+	AuthHeader         string   `json:"auth_header,omitempty"`
+	HostFormat         string   `json:"host_format,omitempty"`
+	OriginPort         uint16   `json:"origin_port,omitempty"`
+	Path               string   `json:"path,omitempty"`
+	PreferredIPs       []string `json:"preferred_ips,omitempty"`
+	AutoSelectIP       *bool    `json:"auto_select_ip,omitempty"`
+	PlainHTTP          *bool    `json:"plain_http,omitempty"`
+	InsecureSkipVerify *bool    `json:"insecure_skip_verify,omitempty"`
+}
+
+func parseOptBoolQuery(q url.Values, key string) (*bool, error) {
+	if !q.Has(key) {
+		return nil, nil
+	}
+	v := strings.ToLower(strings.TrimSpace(q.Get(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		b := true
+		return &b, nil
+	case "0", "false", "no", "off":
+		b := false
+		return &b, nil
+	default:
+		return nil, fmt.Errorf("无效布尔参数 %s=%q", key, q.Get(key))
+	}
+}
+
+// ParseKotCFURI parses a kot-cf://<auth_token>@<domain>?...#<name> quick-override URI.
+func ParseKotCFURI(raw string) (CFOverride, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return CFOverride{}, errors.New("kot-cf:// URI 不能为空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return CFOverride{}, fmt.Errorf("解析 kot-cf:// 失败: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "kot-cf") {
+		return CFOverride{}, fmt.Errorf("不支持的协议 %q，需要 kot-cf://", u.Scheme)
+	}
+	if u.User == nil {
+		return CFOverride{}, errors.New("kot-cf:// 缺少 auth_token (格式: kot-cf://<auth_token>@<domain>)")
+	}
+	token := u.User.Username()
+	if pass, hasPass := u.User.Password(); hasPass {
+		token = token + ":" + pass
+	}
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return CFOverride{}, errors.New("kot-cf:// auth_token 不能为空")
+	}
+	domain := NormalizeWildcardDomain(u.Hostname())
+	if domain == "" {
+		return CFOverride{}, errors.New("kot-cf:// 缺少泛域名")
+	}
+
+	q := u.Query()
+	hdr := strings.TrimSpace(q.Get("hdr"))
+	if hdr == "" {
+		hdr = strings.TrimSpace(q.Get("header"))
+	}
+	if hdr != "" && !isValidHTTPHeaderName(hdr) {
+		return CFOverride{}, fmt.Errorf("无效 auth_header %q", hdr)
+	}
+	fmtMode := strings.ToLower(strings.TrimSpace(q.Get("fmt")))
+	if fmtMode == "" {
+		fmtMode = strings.ToLower(strings.TrimSpace(q.Get("format")))
+	}
+	if fmtMode != "" && fmtMode != "masked" && fmtMode != "dashed" {
+		return CFOverride{}, fmt.Errorf("无效 host_format %q，仅支持 masked 或 dashed", fmtMode)
+	}
+	xPath := strings.TrimSpace(q.Get("path"))
+	if xPath != "" && !strings.HasPrefix(xPath, "/") {
+		xPath = "/" + xPath
+	}
+
+	var prefs []string
+	if rawIPs := strings.TrimSpace(q.Get("ips")); rawIPs != "" {
+		for _, tok := range strings.Split(rawIPs, ",") {
+			if tok = strings.TrimSpace(tok); tok != "" {
+				prefs = append(prefs, tok)
+			}
+		}
+		prefs = normalizePreferredIPList(prefs)
+	}
+
+	ov := CFOverride{
+		Name:         strings.TrimSpace(u.Fragment),
+		Domain:       domain,
+		AuthToken:    token,
+		AuthHeader:   hdr,
+		HostFormat:   fmtMode,
+		Path:         xPath,
+		PreferredIPs: prefs,
+	}
+	if ps := strings.TrimSpace(q.Get("port")); ps != "" {
+		n, perr := strconv.Atoi(ps)
+		if perr != nil || n < 1 || n > 65535 {
+			return CFOverride{}, fmt.Errorf("无效回源端口 port=%q（需要 1..65535）", ps)
+		}
+		ov.OriginPort = uint16(n)
+	}
+	if ov.AutoSelectIP, err = parseOptBoolQuery(q, "auto_ip"); err != nil {
+		return CFOverride{}, err
+	}
+	if ov.PlainHTTP, err = parseOptBoolQuery(q, "plain"); err != nil {
+		return CFOverride{}, err
+	}
+	if ov.InsecureSkipVerify, err = parseOptBoolQuery(q, "insecure"); err != nil {
+		return CFOverride{}, err
+	}
+	return ov, nil
+}
+
+// FormatKotCFURI encodes ov as a compact canonical kot-cf:// URI omitting defaults.
+func FormatKotCFURI(ov CFOverride) string {
+	domain := NormalizeWildcardDomain(ov.Domain)
+	u := &url.URL{
+		Scheme: "kot-cf",
+		User:   url.User(strings.TrimSpace(ov.AuthToken)),
+		Host:   domain,
+	}
+	q := url.Values{}
+	if hdr := strings.TrimSpace(ov.AuthHeader); hdr != "" && hdr != defaultCFAuthHeader {
+		q.Set("hdr", hdr)
+	}
+	if fm := strings.ToLower(strings.TrimSpace(ov.HostFormat)); fm != "" && fm != "masked" {
+		q.Set("fmt", fm)
+	}
+	if ov.OriginPort > 0 {
+		q.Set("port", strconv.Itoa(int(ov.OriginPort)))
+	}
+	if p := strings.TrimSpace(ov.Path); p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		if p != DefaultXHTTPPath {
+			q.Set("path", p)
+		}
+	}
+	if prefs := normalizePreferredIPList(ov.PreferredIPs); len(prefs) > 0 {
+		q.Set("ips", strings.Join(prefs, ","))
+	}
+	if ov.AutoSelectIP != nil && !*ov.AutoSelectIP {
+		q.Set("auto_ip", "false")
+	}
+	if ov.PlainHTTP != nil && *ov.PlainHTTP {
+		q.Set("plain", "true")
+	}
+	if ov.InsecureSkipVerify != nil && !*ov.InsecureSkipVerify {
+		q.Set("insecure", "false")
+	}
+	if len(q) > 0 {
+		u.RawQuery = q.Encode()
+	}
+	if name := strings.TrimSpace(ov.Name); name != "" {
+		u.Fragment = name
+	}
+	return u.String()
+}
+
+// ApplyCFOverridesToXHTTP merges or replaces kot-cf:// overrides onto an XHTTPTransportConf.
+func ApplyCFOverridesToXHTTP(dst *XHTTPTransportConf, overrides []CFOverride, replace bool, overridePrefs []string) {
+	if dst == nil || len(overrides) == 0 {
+		return
+	}
+	first := overrides[0]
+	if p := strings.TrimSpace(first.Path); p != "" {
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		dst.Path = p
+	} else if strings.TrimSpace(dst.Path) == "" {
+		dst.Path = DefaultXHTTPPath
+	}
+	if first.PlainHTTP != nil {
+		dst.PlainHTTP = *first.PlainHTTP
+	}
+	if first.InsecureSkipVerify != nil {
+		v := *first.InsecureSkipVerify
+		dst.InsecureSkipVerify = &v
+	} else if dst.InsecureSkipVerify == nil {
+		v := true
+		dst.InsecureSkipVerify = &v
+	}
+
+	cf := &dst.CFDynamic
+	cf.Enabled = boolPtr(true)
+	effHeader := func(o CFOverride) string {
+		if h := strings.TrimSpace(o.AuthHeader); h != "" {
+			return h
+		}
+		return defaultCFAuthHeader
+	}
+	effFmt := func(o CFOverride) string {
+		if f := strings.ToLower(strings.TrimSpace(o.HostFormat)); f != "" {
+			return f
+		}
+		return "masked"
+	}
+
+	optPrefs := normalizePreferredIPList(overridePrefs)
+	if len(optPrefs) > 0 {
+		cf.PreferredIPs = optPrefs
+	} else if len(first.PreferredIPs) > 0 && len(overrides) == 1 && len(cf.Domains) == 0 {
+		cf.PreferredIPs = append([]string(nil), first.PreferredIPs...)
+	}
+	if first.AutoSelectIP != nil && len(overrides) == 1 && len(cf.Domains) == 0 {
+		v := *first.AutoSelectIP
+		cf.AutoSelectIP = &v
+	}
+
+	singleMode := len(overrides) == 1 && (replace || (len(cf.Domains) == 0 && (cf.Domain == "" || NormalizeWildcardDomain(cf.Domain) == first.Domain)))
+	if singleMode {
+		cf.Domain = first.Domain
+		cf.AuthToken = first.AuthToken
+		cf.AuthHeader = effHeader(first)
+		cf.HostFormat = effFmt(first)
+		cf.OriginPort = first.OriginPort
+		cf.Domains = nil
+		return
+	}
+
+	var pool []XHTTPCloudflareDomain
+	seen := make(map[string]int)
+	upsert := func(d XHTTPCloudflareDomain) {
+		d.Domain = NormalizeWildcardDomain(d.Domain)
+		if d.Domain == "" {
+			return
+		}
+		if idx, ok := seen[d.Domain]; ok {
+			pool[idx] = d
+			return
+		}
+		seen[d.Domain] = len(pool)
+		pool = append(pool, d)
+	}
+	if !replace {
+		for _, d := range cf.ResolvedDomains() {
+			upsert(d)
+		}
+	}
+	for _, ov := range overrides {
+		upsert(XHTTPCloudflareDomain{
+			Domain:       ov.Domain,
+			AuthToken:    ov.AuthToken,
+			AuthHeader:   effHeader(ov),
+			HostFormat:   effFmt(ov),
+			OriginPort:   ov.OriginPort,
+			PreferredIPs: append([]string(nil), ov.PreferredIPs...),
+			AutoSelectIP: ov.AutoSelectIP,
+		})
+	}
+	cf.Domain = ""
+	cf.AuthToken = ""
+	cf.AuthHeader = ""
+	cf.HostFormat = ""
+	cf.OriginPort = 0
+	cf.Domains = pool
+}
