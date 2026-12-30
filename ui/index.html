@@ -120,11 +120,11 @@
           <div class="card-head">
             <h3>快速入口与传输控制</h3>
             <div class="head-actions">
-              <div class="seg seg-sm" id="tx-switch">
-                <button data-tx="auto" class="active">Auto</button>
-                <button data-tx="faketcp">Fake-TCP</button>
-                <button data-tx="udp">UDP-H3</button>
-                <button data-tx="xhttp">XHTTP</button>
+              <div class="seg seg-sm" id="tx-switch" title="切换全局代理方式（自动或手动固定 Tier）">
+                <button data-tx="auto" class="active">自动 T1→T3</button>
+                <button data-tx="faketcp">T1 Fake-TCP</button>
+                <button data-tx="udp">T2 UDP-H3</button>
+                <button data-tx="xhttp">T3 XHTTP</button>
               </div>
               <button class="btn btn-secondary btn-sm" id="btn-dash-import-uri">导入 kot://</button>
               <button class="btn btn-primary btn-sm" id="btn-dash-add-node">+ 节点</button>
@@ -138,6 +138,7 @@
               <span class="pill" id="pill-core-ver">核心检测</span>
               <span class="pill" id="pill-priv">权限</span>
               <span class="pill" id="pill-tun">TUN</span>
+              <span class="pill" id="pill-cf">CF XHTTP</span>
             </div>
           </div>
         </div>
@@ -187,7 +188,7 @@
                 <tr>
                   <th>节点 / 分组</th>
                   <th>服务器地址</th>
-                  <th>参数 / 端口范围</th>
+                  <th>代理方式 / 参数</th>
                   <th>延迟</th>
                   <th style="text-align:right">操作</th>
                 </tr>
@@ -355,12 +356,12 @@
                 </div>
               </label>
               <label class="field">
-                <span>传输模式 (transport)</span>
+                <span>代理方式 (transport)</span>
                 <select id="kot-transport">
-                  <option value="auto">auto（Fake-TCP → UDP-H3 → XHTTP）</option>
-                  <option value="faketcp">faketcp（需 Root/Admin/WinDivert/Npcap）</option>
-                  <option value="udp">udp（免特权 QUIC/H3 伪装）</option>
-                  <option value="xhttp">xhttp（免特权 HTTP/2 分流）</option>
+                  <option value="auto">自动回退（T1 Fake-TCP → T2 UDP-H3 → T3 XHTTP）</option>
+                  <option value="faketcp">Tier-1: Fake-TCP（需 Root/Admin/WinDivert/Npcap）</option>
+                  <option value="udp">Tier-2: UDP-H3（免特权 QUIC/H3 伪装）</option>
+                  <option value="xhttp">Tier-3: XHTTP（免特权 HTTP/2 + 支持 CF 泛域名）</option>
                 </select>
               </label>
               <label class="field">
@@ -444,6 +445,88 @@
         </div>
 
         <div class="card" style="margin-top:16px">
+          <div class="card-head">
+            <h3>Cloudflare 泛域名动态回源（Tier-3 XHTTP）</h3>
+            <span class="pill" id="cf-status-pill">未启用</span>
+          </div>
+          <div class="form-grid">
+            <label class="field">
+              <span>启用 CF 动态回源 (cf_dynamic.enabled)</span>
+              <label class="toggle-inline"><input type="checkbox" id="cf-enabled"><span>Tier-3 自动走 CF 边缘与 packet-up</span></label>
+            </label>
+            <label class="field">
+              <span>自动优选最快 CF 边缘 (auto_select_ip)</span>
+              <label class="toggle-inline"><input type="checkbox" id="cf-auto-select" checked><span>并发竞速 TCP+TLS 并缓存 5m</span></label>
+            </label>
+            <label class="field">
+              <span>XHTTP 路径 (xhttp.path)</span>
+              <input type="text" id="cf-xhttp-path" placeholder="/api/v2/stream 或 /assets/sync">
+            </label>
+            <label class="field">
+              <span>主泛域名 (domain，可选)</span>
+              <input type="text" id="cf-domain" placeholder="example.com（无需 *.）">
+            </label>
+            <label class="field full">
+              <span>全局鉴权密钥 (auth_token，与 PSK 隔离)</span>
+              <div class="input-row">
+                <input type="password" id="cf-auth-token" placeholder="Worker 部署脚本输出的 AUTH_TOKEN">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-gen-cf-token">生成</button>
+              </div>
+            </label>
+            <label class="field">
+              <span>自定义鉴权头 (auth_header)</span>
+              <input type="text" id="cf-auth-header" placeholder="X-Client-Signature">
+            </label>
+            <label class="field">
+              <span>子域编码格式 (host_format)</span>
+              <select id="cf-host-format">
+                <option value="masked">masked（默认，8位混淆十六进制）</option>
+                <option value="dashed">dashed（a-b-c-d 明文）</option>
+              </select>
+            </label>
+            <label class="field full">
+              <span>优选 CF 域名 / IP 列表（每行或逗号分隔，支持 IPv4 / [IPv6]:端口 / 域名）</span>
+              <textarea id="cf-preferred-ips" class="code-editor small" placeholder="104.16.132.229&#10;172.64.155.209&#10;saas.sin.fan&#10;cf.example.com:443"></textarea>
+              <div class="head-actions" style="margin-top:6px">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-probe">测速优选 CF 节点</button>
+                <span class="muted" id="cf-probe-summary"></span>
+              </div>
+              <div id="cf-probe-results" class="probe-chips"></div>
+            </label>
+            <div class="field full">
+              <div class="card-head" style="margin-bottom:6px">
+                <span style="font-size:12px;color:var(--text-muted)">泛域名列表（domains 多账号防 429 自动故障转移）</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-bulk-toggle">批量粘贴</button>
+              </div>
+              <div class="cf-domain-add">
+                <input type="text" id="cf-add-domain" placeholder="泛域名，如 acct1.example.com">
+                <input type="password" id="cf-add-token" placeholder="独立 auth_token（留空继承全局）">
+                <input type="text" id="cf-add-prefs" placeholder="独立优选 IP（逗号分隔，可选）">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-add-domain">添加</button>
+              </div>
+              <div id="cf-bulk-box" class="hidden" style="margin-top:8px">
+                <textarea id="cf-bulk-text" class="code-editor small" placeholder="每行一条：acct1.example.com 或 acct2.example.com,独立token"></textarea>
+                <div class="head-actions" style="margin-top:6px;justify-content:flex-end">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-cf-bulk-apply">导入到列表</button>
+                </div>
+              </div>
+              <div class="table-wrap" style="margin-top:8px">
+                <table class="table">
+                  <thead><tr><th>泛域名</th><th>Token</th><th>独立优选 IP / 覆写</th><th style="text-align:right">操作</th></tr></thead>
+                  <tbody id="cf-domains-body"><tr><td colspan="4" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="field full" style="align-items:flex-end">
+              <div class="head-actions">
+                <button class="btn btn-secondary" id="btn-save-cf-only">仅保存 CF 配置</button>
+                <button class="btn btn-primary" id="btn-save-cf-restart">保存并热重载</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
           <details id="raw-yaml-box">
             <summary style="cursor:pointer;font-weight:600;font-size:14px">直接编辑原始 client.yaml（完整 kot v3.0.0 配置）</summary>
             <div style="margin-top:12px">
@@ -498,13 +581,13 @@
         <label class="field full"><span>额外端口 / 范围 (server_ports，逗号分隔)</span><input type="text" id="node-ports" placeholder="40443, 41000-41050"></label>
         <label class="field"><span>独立 PSK（可选）</span><input type="password" id="node-psk" placeholder="继承全局"></label>
         <label class="field">
-          <span>传输模式覆写</span>
+          <span>代理方式覆写</span>
           <select id="node-tx">
             <option value="">继承全局</option>
-            <option value="auto">auto</option>
-            <option value="faketcp">faketcp</option>
-            <option value="udp">udp</option>
-            <option value="xhttp">xhttp</option>
+            <option value="auto">自动 (T1→T3)</option>
+            <option value="faketcp">Tier-1 Fake-TCP</option>
+            <option value="udp">Tier-2 UDP-H3</option>
+            <option value="xhttp">Tier-3 XHTTP</option>
           </select>
         </label>
         <label class="field"><span>HTTP 独立端口（可选）</span><input type="text" id="node-http" placeholder="留空仅走 Mixed"></label>
@@ -515,6 +598,18 @@
         <label class="field"><span>上限 max_bandwidth_mbps</span><input type="number" id="node-max-bw" min="0" max="10000" placeholder="继承全局"></label>
         <label class="field"><span>条带 stripe_conns</span><input type="text" id="node-stripe" placeholder="auto 或 1-8"></label>
         <label class="field"><span>独立 SNI</span><input type="text" id="node-sni" placeholder="继承全局"></label>
+        <label class="field"><span>独立 XHTTP 路径（可选）</span><input type="text" id="node-xhttp-path" placeholder="继承全局，如 /assets/sync"></label>
+        <label class="field">
+          <span>独立 CF 动态回源</span>
+          <select id="node-cf-mode">
+            <option value="inherit">继承全局</option>
+            <option value="on">强制启用</option>
+            <option value="off">强制关闭</option>
+          </select>
+        </label>
+        <label class="field"><span>独立 CF 泛域名（可选）</span><input type="text" id="node-cf-domain" placeholder="如 edge.example.com"></label>
+        <label class="field"><span>独立 CF Token（可选）</span><input type="password" id="node-cf-token" placeholder="留空继承全局"></label>
+        <label class="field full"><span>独立优选 CF IP/域名（逗号分隔，可选）</span><input type="text" id="node-cf-prefs" placeholder="104.16.132.229, saas.sin.fan"></label>
         <div class="modal-foot full">
           <button type="button" class="btn btn-ghost" id="node-cancel">取消</button>
           <button type="submit" class="btn btn-primary">保存节点</button>

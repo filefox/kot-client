@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestKotURIRoundTrip(t *testing.T) {
@@ -108,5 +110,91 @@ func TestVersionComparison(t *testing.T) {
 	}
 	if IsOlderVersion("v3.0.0", "v3.0.0") {
 		t.Fatalf("expected v3.0.0 == v3.0.0")
+	}
+}
+
+func TestCFDynamicSchemaAndMultiDomain(t *testing.T) {
+	rawYAML := `
+mode: client
+psk: "secret-psk"
+transport: auto
+xhttp:
+  path: "/assets/sync"
+  cf_dynamic:
+    enabled: true
+    auth_token: "global-tok"
+    auth_header: "X-App-Signature"
+    host_format: "masked"
+    preferred_ips:
+      - "104.16.132.229"
+      - "104.16.132.229"
+      - "saas.sin.fan"
+    domains:
+      - "  *.acct1.example.com. "
+      - domain: "acct2.example.com"
+        auth_token: "tok-2"
+        preferred_ips: ["172.64.155.209:443"]
+endpoints:
+  - name: "ep-1"
+    server_addr: "203.0.113.10:40443"
+`
+	var cfg KotConfig
+	if err := yaml.Unmarshal([]byte(rawYAML), &cfg); err != nil {
+		t.Fatalf("yaml.Unmarshal failed: %v", err)
+	}
+	cfg.Normalize()
+	if err := cfg.Validate(true); err != nil {
+		t.Fatalf("Validate failed: %v", err)
+	}
+	if len(cfg.XHTTP.CFDynamic.PreferredIPs) != 2 {
+		t.Fatalf("expected deduped 2 preferred_ips, got %v", cfg.XHTTP.CFDynamic.PreferredIPs)
+	}
+	domains := cfg.XHTTP.CFDynamic.ResolvedDomains()
+	if len(domains) != 2 {
+		t.Fatalf("expected 2 resolved domains, got %+v", domains)
+	}
+	if domains[0].Domain != "acct1.example.com" || domains[0].AuthToken != "global-tok" {
+		t.Fatalf("unexpected domain[0]: %+v", domains[0])
+	}
+	if domains[1].Domain != "acct2.example.com" || domains[1].AuthToken != "tok-2" || domains[1].PreferredIPs[0] != "172.64.155.209:443" {
+		t.Fatalf("unexpected domain[1]: %+v", domains[1])
+	}
+
+	// Enabled without auth_token must fail validation.
+	en := true
+	bad := DefaultKotConfig()
+	bad.PSK = "secret"
+	bad.XHTTP.CFDynamic = XHTTPCloudflareConfig{Enabled: &en, Domain: "example.com"}
+	if err := bad.Validate(false); err == nil {
+		t.Fatalf("expected missing auth_token error")
+	}
+}
+
+func TestPerEndpointTransportSwitch(t *testing.T) {
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer failed: %v", err)
+	}
+	h := srv.routes()
+
+	imp, _ := json.Marshal(map[string]string{"uris": "kot://testpsk@example.com:443#node-a"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/uri/import", bytes.NewReader(imp)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import failed: %s", rec.Body.String())
+	}
+
+	sw, _ := json.Marshal(map[string]any{"transport": "xhttp", "index": 0})
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/control/transport", bytes.NewReader(sw)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("switch transport failed (%d): %s", rec2.Code, rec2.Body.String())
+	}
+	kc, _ := srv.KotConfig()
+	if kc.Endpoints[0].Transport != "xhttp" {
+		t.Fatalf("expected endpoint transport=xhttp, got %q", kc.Endpoints[0].Transport)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -137,6 +139,7 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/tools/interfaces", s.handleInterfaces)
 	mux.HandleFunc("/api/tools/ping", s.handlePing)
 	mux.HandleFunc("/api/tools/ping-all", s.handlePingAll)
+	mux.HandleFunc("/api/tools/cf-probe", s.handleCFProbe)
 	return mux
 }
 
@@ -216,6 +219,7 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		tunActive = true
 	}
 
+	cfDomains := kc.XHTTP.CFDynamic.ResolvedDomains()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":       s.version,
 		"data_dir":      s.dataDir,
@@ -226,18 +230,22 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"tun_active":    tunActive,
 		"settings":      ds,
 		"config_summary": map[string]any{
-			"mode":          kc.Routing.Mode,
-			"balancer":      kc.Routing.Balancer,
-			"transport":     kc.Transport,
-			"mixed_listen":  kc.Mixed.Listen,
-			"dns_listen":    kc.DNS.Listen,
-			"fake_ip":       kc.DNS.FakeIP != nil && *kc.DNS.FakeIP,
-			"sysproxy":      kc.SysProxy.Enabled,
-			"tun_enabled":   kc.TUN.Enabled,
-			"provider":      kc.ClashProvider.Listen,
-			"rule_count":    len(kc.Routing.Rules) + len(kc.Routing.RuleSets),
-			"direct_domain": len(kc.Routing.DirectDomains),
-			"proxy_domain":  len(kc.Routing.ProxyDomains),
+			"mode":               kc.Routing.Mode,
+			"balancer":           kc.Routing.Balancer,
+			"transport":          kc.Transport,
+			"mixed_listen":       kc.Mixed.Listen,
+			"dns_listen":         kc.DNS.Listen,
+			"fake_ip":            kc.DNS.FakeIP != nil && *kc.DNS.FakeIP,
+			"sysproxy":           kc.SysProxy.Enabled,
+			"tun_enabled":        kc.TUN.Enabled,
+			"provider":           kc.ClashProvider.Listen,
+			"rule_count":         len(kc.Routing.Rules) + len(kc.Routing.RuleSets),
+			"direct_domain":      len(kc.Routing.DirectDomains),
+			"proxy_domain":       len(kc.Routing.ProxyDomains),
+			"cf_enabled":         kc.XHTTP.CFDynamic.IsEnabled(),
+			"cf_domain_count":    len(cfDomains),
+			"cf_preferred_count": len(kc.XHTTP.CFDynamic.PreferredIPs),
+			"cf_auto_select":     kc.XHTTP.CFDynamic.AutoSelectIP == nil || *kc.XHTTP.CFDynamic.AutoSelectIP,
 		},
 		"endpoints": kc.Endpoints,
 		"latencies": lats,
@@ -415,24 +423,35 @@ func (s *ControlServer) handleSysProxy(w http.ResponseWriter, r *http.Request) {
 func (s *ControlServer) handleTransport(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Transport string `json:"transport"`
+		Index     *int   `json:"index,omitempty"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	t := strings.ToLower(strings.TrimSpace(body.Transport))
-	if err := validateTransportName(t, false); err != nil {
+	allowEmpty := body.Index != nil
+	if err := validateTransportName(t, allowEmpty); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	kc, _ := s.KotConfig()
-	kc.Transport = t
-	_, err := s.saveAndMaybeReload(kc, true)
+	if body.Index != nil {
+		idx := *body.Index
+		if idx < 0 || idx >= len(kc.Endpoints) {
+			writeErr(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		kc.Endpoints[idx].Transport = t
+	} else {
+		kc.Transport = t
+	}
+	_, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "transport": t})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "transport": t, "index": body.Index})
 }
 
 func (s *ControlServer) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -830,6 +849,88 @@ func (s *ControlServer) handlePingAll(w http.ResponseWriter, r *http.Request) {
 		}(i, ep)
 	}
 	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+type CFProbeResult struct {
+	Target    string `json:"target"`
+	OK        bool   `json:"ok"`
+	LatencyMs int64  `json:"latency_ms"`
+	Error     string `json:"error,omitempty"`
+}
+
+func (s *ControlServer) handleCFProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Targets []string `json:"targets"`
+		SNI     string   `json:"sni"`
+	}
+	_ = decodeJSON(r, &body)
+	kc, _ := s.KotConfig()
+	targets := normalizePreferredIPList(body.Targets)
+	if len(targets) == 0 {
+		targets = normalizePreferredIPList(kc.XHTTP.CFDynamic.PreferredIPs)
+	}
+	if len(targets) == 0 {
+		writeErr(w, http.StatusBadRequest, "请先填写至少一个优选 CF 域名或 IP")
+		return
+	}
+	sni := strings.TrimSpace(body.SNI)
+	if sni == "" {
+		if ds := kc.XHTTP.CFDynamic.ResolvedDomains(); len(ds) > 0 {
+			sni = "probe." + ds[0].Domain
+		}
+	}
+	results := make([]CFProbeResult, len(targets))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for i, raw := range targets {
+		wg.Add(1)
+		go func(idx int, entry string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			res := CFProbeResult{Target: entry}
+			host, port, ip, err := ParseServerHost(entry)
+			if err != nil {
+				res.Error = err.Error()
+				results[idx] = res
+				return
+			}
+			dialHost := host
+			if ip.IsValid() {
+				dialHost = ip.String()
+			}
+			tgt := net.JoinHostPort(dialHost, strconv.Itoa(int(port)))
+			probeSNI := sni
+			if probeSNI == "" && !ip.IsValid() {
+				probeSNI = host
+			}
+			d := &net.Dialer{Timeout: 3 * time.Second}
+			tlsCfg := &tls.Config{ServerName: probeSNI, InsecureSkipVerify: true}
+			start := time.Now()
+			conn, derr := tls.DialWithDialer(d, "tcp", tgt, tlsCfg)
+			res.LatencyMs = max(1, time.Since(start).Milliseconds())
+			if derr != nil {
+				res.Error = derr.Error()
+				results[idx] = res
+				return
+			}
+			_ = conn.Close()
+			res.OK = true
+			results[idx] = res
+		}(i, raw)
+	}
+	wg.Wait()
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].OK != results[j].OK {
+			return results[i].OK
+		}
+		return results[i].LatencyMs < results[j].LatencyMs
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
 

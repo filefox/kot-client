@@ -135,6 +135,9 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
 .group-tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600; background: rgba(129, 140, 248, 0.14); color: #a5b4fc; margin-top: 2px; }
 .scores-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
 .score-chip { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg-input); font-size: 12px; }
+.cf-domain-add { display: grid; grid-template-columns: 1.2fr 1fr 1.2fr auto; gap: 8px; align-items: center; }
+.probe-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.inline-tx-select { width: auto; padding: 3px 6px; font-size: 11.5px; border-radius: 6px; }
 
 .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
 .table { width: 100%; border-collapse: collapse; min-width: 560px; }
@@ -219,6 +222,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
   }
   .mobile-hero-meta { margin-top: 10px; font-size: 12px; color: var(--text-muted); }
   .form-grid { grid-template-columns: 1fr; }
+  .cf-domain-add { grid-template-columns: 1fr; }
   .env-mini { margin-left: 0; }
   .toast-container { bottom: calc(76px + env(safe-area-inset-bottom)); right: 12px; left: 12px; }
   .logs-card { height: calc(100vh - 190px); }

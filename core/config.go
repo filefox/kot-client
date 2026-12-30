@@ -172,13 +172,170 @@ type UDPTransportConfig struct {
 	MaxBindPorts   int    `yaml:"max_bind_ports,omitempty" json:"max_bind_ports,omitempty"`
 }
 
+type XHTTPCloudflareDomain struct {
+	Domain       string   `yaml:"domain" json:"domain"`
+	AuthToken    string   `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+	AuthHeader   string   `yaml:"auth_header,omitempty" json:"auth_header,omitempty"`
+	HostFormat   string   `yaml:"host_format,omitempty" json:"host_format,omitempty"`
+	PreferredIPs []string `yaml:"preferred_ips,omitempty" json:"preferred_ips,omitempty"`
+	AutoSelectIP *bool    `yaml:"auto_select_ip,omitempty" json:"auto_select_ip,omitempty"`
+}
+
+func (d *XHTTPCloudflareDomain) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!str" {
+		d.Domain = value.Value
+		return nil
+	}
+	type rawDomain XHTTPCloudflareDomain
+	var raw rawDomain
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*d = XHTTPCloudflareDomain(raw)
+	return nil
+}
+
+type XHTTPCloudflareConfig struct {
+	Enabled      *bool                   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Domain       string                  `yaml:"domain,omitempty" json:"domain,omitempty"`
+	AuthToken    string                  `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+	AuthHeader   string                  `yaml:"auth_header,omitempty" json:"auth_header,omitempty"`
+	HostFormat   string                  `yaml:"host_format,omitempty" json:"host_format,omitempty"`
+	PreferredIPs []string                `yaml:"preferred_ips,omitempty" json:"preferred_ips,omitempty"`
+	AutoSelectIP *bool                   `yaml:"auto_select_ip,omitempty" json:"auto_select_ip,omitempty"`
+	Domains      []XHTTPCloudflareDomain `yaml:"domains,omitempty" json:"domains,omitempty"`
+}
+
+func (x XHTTPCloudflareConfig) IsEnabled() bool {
+	return x.Enabled != nil && *x.Enabled
+}
+
+func (x XHTTPCloudflareConfig) ResolvedDomains() []XHTTPCloudflareDomain {
+	rawList := make([]XHTTPCloudflareDomain, 0, len(x.Domains)+1)
+	if d := NormalizeWildcardDomain(x.Domain); d != "" {
+		rawList = append(rawList, XHTTPCloudflareDomain{
+			Domain:       d,
+			AuthToken:    strings.TrimSpace(x.AuthToken),
+			AuthHeader:   strings.TrimSpace(x.AuthHeader),
+			HostFormat:   strings.ToLower(strings.TrimSpace(x.HostFormat)),
+			PreferredIPs: normalizePreferredIPList(x.PreferredIPs),
+			AutoSelectIP: x.AutoSelectIP,
+		})
+	}
+	for _, entry := range x.Domains {
+		d := NormalizeWildcardDomain(entry.Domain)
+		if d == "" {
+			continue
+		}
+		tok := strings.TrimSpace(entry.AuthToken)
+		if tok == "" {
+			tok = strings.TrimSpace(x.AuthToken)
+		}
+		hdr := strings.TrimSpace(entry.AuthHeader)
+		if hdr == "" {
+			hdr = strings.TrimSpace(x.AuthHeader)
+		}
+		fm := strings.ToLower(strings.TrimSpace(entry.HostFormat))
+		if fm == "" {
+			fm = strings.ToLower(strings.TrimSpace(x.HostFormat))
+		}
+		prefs := normalizePreferredIPList(entry.PreferredIPs)
+		if len(prefs) == 0 && len(x.PreferredIPs) > 0 {
+			prefs = normalizePreferredIPList(x.PreferredIPs)
+		}
+		autoSel := entry.AutoSelectIP
+		if autoSel == nil {
+			autoSel = x.AutoSelectIP
+		}
+		rawList = append(rawList, XHTTPCloudflareDomain{
+			Domain:       d,
+			AuthToken:    tok,
+			AuthHeader:   hdr,
+			HostFormat:   fm,
+			PreferredIPs: prefs,
+			AutoSelectIP: autoSel,
+		})
+	}
+	if len(rawList) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(rawList))
+	out := make([]XHTTPCloudflareDomain, 0, len(rawList))
+	for _, item := range rawList {
+		if seen[item.Domain] {
+			continue
+		}
+		seen[item.Domain] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func NormalizeWildcardDomain(raw string) string {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimSuffix(d, ".")
+	return strings.TrimSpace(d)
+}
+
+func normalizePreferredIPList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" || seen[strings.ToLower(v)] {
+			continue
+		}
+		seen[strings.ToLower(v)] = true
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeCFConfig(cf *XHTTPCloudflareConfig) {
+	if cf == nil {
+		return
+	}
+	cf.Domain = NormalizeWildcardDomain(cf.Domain)
+	cf.AuthToken = strings.TrimSpace(cf.AuthToken)
+	cf.AuthHeader = strings.TrimSpace(cf.AuthHeader)
+	cf.HostFormat = strings.ToLower(strings.TrimSpace(cf.HostFormat))
+	cf.PreferredIPs = normalizePreferredIPList(cf.PreferredIPs)
+	if len(cf.Domains) > 0 {
+		cleaned := make([]XHTTPCloudflareDomain, 0, len(cf.Domains))
+		for _, item := range cf.Domains {
+			d := NormalizeWildcardDomain(item.Domain)
+			if d == "" {
+				continue
+			}
+			item.Domain = d
+			item.AuthToken = strings.TrimSpace(item.AuthToken)
+			item.AuthHeader = strings.TrimSpace(item.AuthHeader)
+			item.HostFormat = strings.ToLower(strings.TrimSpace(item.HostFormat))
+			item.PreferredIPs = normalizePreferredIPList(item.PreferredIPs)
+			cleaned = append(cleaned, item)
+		}
+		cf.Domains = cleaned
+	}
+}
+
 type XHTTPTransportConf struct {
-	Listen             string `yaml:"listen,omitempty" json:"listen,omitempty"`
-	Path               string `yaml:"path,omitempty" json:"path,omitempty"`
-	Host               string `yaml:"host,omitempty" json:"host,omitempty"`
-	Proxy              string `yaml:"proxy,omitempty" json:"proxy,omitempty"`
-	InsecureSkipVerify *bool  `yaml:"insecure_skip_verify,omitempty" json:"insecure_skip_verify,omitempty"`
-	PlainHTTP          bool   `yaml:"plain_http,omitempty" json:"plain_http,omitempty"`
+	Listen             string                `yaml:"listen,omitempty" json:"listen,omitempty"`
+	Path               string                `yaml:"path,omitempty" json:"path,omitempty"`
+	Host               string                `yaml:"host,omitempty" json:"host,omitempty"`
+	Proxy              string                `yaml:"proxy,omitempty" json:"proxy,omitempty"`
+	InsecureSkipVerify *bool                 `yaml:"insecure_skip_verify,omitempty" json:"insecure_skip_verify,omitempty"`
+	PlainHTTP          bool                  `yaml:"plain_http,omitempty" json:"plain_http,omitempty"`
+	CFDynamic          XHTTPCloudflareConfig `yaml:"cf_dynamic,omitempty" json:"cf_dynamic,omitempty"`
 }
 
 type TLSConfig struct {
@@ -583,6 +740,7 @@ func (c *KotConfig) Normalize() {
 	if c.Datagram.FEC == "" {
 		c.Datagram.FEC = "auto"
 	}
+	normalizeCFConfig(&c.XHTTP.CFDynamic)
 	if c.Endpoints == nil {
 		c.Endpoints = []EndpointConfig{}
 	}
@@ -599,6 +757,9 @@ func (c *KotConfig) Normalize() {
 		}
 		if ep.KCP != nil {
 			ep.KCP.Mode = strings.ToLower(strings.TrimSpace(ep.KCP.Mode))
+		}
+		if ep.XHTTP != nil {
+			normalizeCFConfig(&ep.XHTTP.CFDynamic)
 		}
 	}
 }
@@ -733,6 +894,9 @@ func (c *KotConfig) Validate(requireEndpoints bool) error {
 			return fmt.Errorf("xhttp.proxy %q 不是合法 URL", c.XHTTP.Proxy)
 		}
 	}
+	if err := validateCFDynamicConfig(c.XHTTP.CFDynamic); err != nil {
+		return err
+	}
 	if c.Mixed.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.Mixed.Listen); err != nil {
 			return fmt.Errorf("mixed.listen %q 无效: %w", c.Mixed.Listen, err)
@@ -815,6 +979,14 @@ func (c *KotConfig) Validate(requireEndpoints bool) error {
 				return fmt.Errorf("节点 %q: %w", name, err)
 			}
 		}
+		if ep.XHTTP != nil {
+			if ep.XHTTP.Path != "" && !strings.HasPrefix(ep.XHTTP.Path, "/") {
+				return fmt.Errorf("节点 %q xhttp.path %q 必须以 / 开头", name, ep.XHTTP.Path)
+			}
+			if err := validateCFDynamicConfig(ep.XHTTP.CFDynamic); err != nil {
+				return fmt.Errorf("节点 %q: %w", name, err)
+			}
+		}
 		for _, pr := range ep.ServerPorts {
 			if err := ValidatePortRangeToken(pr); err != nil {
 				return fmt.Errorf("节点 %q server_ports %q 无效: %w", name, pr, err)
@@ -853,6 +1025,100 @@ func (c *KotConfig) Validate(requireEndpoints bool) error {
 			if err := checkListen("Forward", ep.Forward.Listen); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		ch := name[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateCFDomainName(raw string) error {
+	domain := NormalizeWildcardDomain(raw)
+	if len(domain) > 237 {
+		return fmt.Errorf("泛域名 %q 超出最大长度 237", raw)
+	}
+	if strings.ContainsAny(domain, " \t\r\n/:*@?#") || !strings.Contains(domain, ".") {
+		return fmt.Errorf("无效泛域名 %q（请填根域名或子域，如 example.com）", raw)
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("泛域名 %q 标签长度无效", raw)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("泛域名 %q 标签不能以 '-' 开头或结尾", raw)
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-') {
+				return fmt.Errorf("泛域名 %q 含非法字符 %q", raw, ch)
+			}
+		}
+	}
+	return nil
+}
+
+func validateCFDynamicFields(hostFormat, authHeader string, preferredIPs []string) error {
+	switch strings.ToLower(strings.TrimSpace(hostFormat)) {
+	case "", "masked", "dashed":
+	default:
+		return fmt.Errorf("不支持的 host_format %q（可选 masked / dashed）", hostFormat)
+	}
+	if h := strings.TrimSpace(authHeader); h != "" && !isValidHTTPHeaderName(h) {
+		return fmt.Errorf("无效的 auth_header %q（仅允许 [A-Za-z0-9-_]）", authHeader)
+	}
+	for _, raw := range preferredIPs {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if _, _, _, err := ParseServerHost(entry); err != nil {
+			return fmt.Errorf("无效的优选 CF 域名/IP %q: %w", raw, err)
+		}
+	}
+	return nil
+}
+
+func validateCFDynamicConfig(cf XHTTPCloudflareConfig) error {
+	if err := validateCFDynamicFields(cf.HostFormat, cf.AuthHeader, cf.PreferredIPs); err != nil {
+		return err
+	}
+	if d := NormalizeWildcardDomain(cf.Domain); d != "" {
+		if err := validateCFDomainName(cf.Domain); err != nil {
+			return err
+		}
+	}
+	for _, item := range cf.Domains {
+		if err := validateCFDynamicFields(item.HostFormat, item.AuthHeader, item.PreferredIPs); err != nil {
+			return err
+		}
+		if err := validateCFDomainName(item.Domain); err != nil {
+			return err
+		}
+	}
+	if !cf.IsEnabled() {
+		return nil
+	}
+	resolved := cf.ResolvedDomains()
+	if len(resolved) == 0 {
+		return errors.New("启用 Cloudflare 动态回源时必须配置至少一个泛域名（domain 或 domains）")
+	}
+	for _, item := range resolved {
+		if err := validateCFDomainName(item.Domain); err != nil {
+			return err
+		}
+		if strings.TrimSpace(item.AuthToken) == "" {
+			return fmt.Errorf("泛域名 %q 缺少 auth_token（HMAC 鉴权密钥）", item.Domain)
 		}
 	}
 	return nil

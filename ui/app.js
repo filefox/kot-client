@@ -25,6 +25,7 @@
   let state = null;
   let kotCfg = null;
   let kotRaw = "";
+  let cfDomains = [];
   let logEntries = [];
   let logSource = null;
 
@@ -168,6 +169,8 @@
     $("pill-priv").textContent = env.is_admin ? "Root/Admin" : (env.root_available ? "Root 可用" : "免特权模式");
     $("pill-tun").className = `pill ${tun_active ? "ok" : ""}`;
     $("pill-tun").textContent = tun_active ? "TUN 活跃" : "TUN 待机";
+    $("pill-cf").className = `pill ${cs.cf_enabled ? "ok" : ""}`;
+    $("pill-cf").textContent = cs.cf_enabled ? `CF ${cs.cf_domain_count || 0}域/${cs.cf_preferred_count || 0}优` : "CF 未启用";
 
     const banners = [];
     if (!core.found) {
@@ -224,15 +227,22 @@
       ntb.innerHTML = endpoints.map((ep, i) => {
         const lp = latencies?.[ep.name];
         const badges = [];
-        if (ep.transport) badges.push(`<span class="badge-mini">${esc(ep.transport)}</span>`);
         if (ep.server_ports?.length) badges.push(`<span class="badge-mini">ports:${esc(ep.server_ports.join(","))}</span>`);
         if (ep.stripe_conns !== undefined && ep.stripe_conns !== null) badges.push(`<span class="badge-mini">stripe:${esc(ep.stripe_conns)}</span>`);
         if (ep.kcp?.max_bandwidth_mbps) badges.push(`<span class="badge-mini">≤${ep.kcp.max_bandwidth_mbps}M</span>`);
+        if (ep.xhttp?.cf_dynamic?.enabled) badges.push(`<span class="badge-mini">CF</span>`);
+        const txSel = `<select class="inline-tx-select" data-tx-idx="${i}" title="切换此节点代理方式">
+          <option value="" ${!ep.transport ? "selected" : ""}>继承(${esc(cs.transport || "auto")})</option>
+          <option value="auto" ${ep.transport === "auto" ? "selected" : ""}>自动 T1→T3</option>
+          <option value="faketcp" ${ep.transport === "faketcp" ? "selected" : ""}>T1 Fake-TCP</option>
+          <option value="udp" ${ep.transport === "udp" ? "selected" : ""}>T2 UDP-H3</option>
+          <option value="xhttp" ${ep.transport === "xhttp" ? "selected" : ""}>T3 XHTTP</option>
+        </select>`;
         const pingTxt = lp ? (lp.ok ? `${lp.latency_ms}ms` : "超时") : "未测";
         return `<tr>
           <td><strong>${esc(ep.name)}</strong>${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
           <td class="mono">${esc(ep.server_addr)}</td>
-          <td>${badges.join(" ") || "-"}</td>
+          <td>${txSel} ${badges.join(" ")}</td>
           <td class="mono">${esc(pingTxt)}</td>
           <td><div class="row-actions">
             <button class="btn btn-ghost btn-sm" data-ping="${i}">测速</button>
@@ -242,6 +252,14 @@
           </div></td>
         </tr>`;
       }).join("");
+      ntb.querySelectorAll("[data-tx-idx]").forEach((sel) => sel.onchange = async () => {
+        const idx = Number(sel.dataset.txIdx);
+        try {
+          await api("/api/control/transport", { method: "POST", body: { index: idx, transport: sel.value } });
+          toast(`节点代理方式已切换为 ${sel.value || "继承全局"}`);
+          loadConfig(); refreshStatus();
+        } catch (err) { toast(err.message, "err"); }
+      });
       ntb.querySelectorAll("[data-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.ping)));
       ntb.querySelectorAll("[data-export]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.export)));
       ntb.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.edit)));
@@ -377,6 +395,20 @@
         $("rt-proxy-domains").value = (kotCfg.routing?.proxy_domains || []).join(", ");
         $("rt-block-domains").value = (kotCfg.routing?.block_domains || []).join(", ");
         $("rt-rules").value = (kotCfg.routing?.rules || []).join("\n");
+
+        const cf = kotCfg.xhttp?.cf_dynamic || {};
+        $("cf-enabled").checked = !!cf.enabled;
+        $("cf-status-pill").className = `pill ${cf.enabled ? "ok" : ""}`;
+        $("cf-status-pill").textContent = cf.enabled ? "已启用" : "未启用";
+        $("cf-auto-select").checked = cf.auto_select_ip !== false;
+        $("cf-xhttp-path").value = kotCfg.xhttp?.path || "";
+        $("cf-domain").value = cf.domain || "";
+        $("cf-auth-token").value = cf.auth_token || "";
+        $("cf-auth-header").value = cf.auth_header || "";
+        $("cf-host-format").value = cf.host_format || "masked";
+        $("cf-preferred-ips").value = (cf.preferred_ips || []).join("\n");
+        cfDomains = (cf.domains || []).map((d) => typeof d === "string" ? { domain: d } : Object.assign({}, d));
+        renderCFDomains();
       }
       if (state?.settings) {
         const ds = state.settings;
@@ -393,6 +425,116 @@
       if (document.activeElement !== $("raw-yaml-editor")) $("raw-yaml-editor").value = kotRaw;
     } catch {}
   }
+
+  function renderCFDomains() {
+    const tb = $("cf-domains-body");
+    if (!cfDomains.length) {
+      tb.innerHTML = `<tr><td colspan="4" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr>`;
+      return;
+    }
+    tb.innerHTML = cfDomains.map((d, i) => `<tr>
+      <td class="mono"><strong>${esc(d.domain)}</strong></td>
+      <td class="muted mono">${d.auth_token ? "独立密钥" : "继承全局"}</td>
+      <td class="muted mono">${d.preferred_ips?.length ? esc(d.preferred_ips.join(", ")) : "继承全局"}</td>
+      <td style="text-align:right"><button type="button" class="btn btn-danger btn-sm" data-del-cfd="${i}">删除</button></td>
+    </tr>`).join("");
+    tb.querySelectorAll("[data-del-cfd]").forEach((b) => b.onclick = () => {
+      cfDomains.splice(Number(b.dataset.delCfd), 1);
+      renderCFDomains();
+    });
+  }
+
+  $("btn-gen-cf-token").onclick = async () => {
+    try {
+      const g = await api("/api/tools/generate");
+      $("cf-auth-token").value = g.psk;
+      $("cf-auth-token").type = "text";
+    } catch (e) { toast(e.message, "err"); }
+  };
+  $("btn-cf-add-domain").onclick = () => {
+    const dom = $("cf-add-domain").value.trim().replace(/^\*\./, "").replace(/\.$/, "");
+    if (!dom) return toast("请输入泛域名", "err");
+    const entry = { domain: dom };
+    const tok = $("cf-add-token").value.trim();
+    if (tok) entry.auth_token = tok;
+    const prefs = $("cf-add-prefs").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+    if (prefs.length) entry.preferred_ips = prefs;
+    cfDomains.push(entry);
+    $("cf-add-domain").value = "";
+    $("cf-add-token").value = "";
+    $("cf-add-prefs").value = "";
+    renderCFDomains();
+  };
+  $("btn-cf-bulk-toggle").onclick = () => $("cf-bulk-box").classList.toggle("hidden");
+  $("btn-cf-bulk-apply").onclick = () => {
+    const lines = $("cf-bulk-text").value.split("\n").map((s) => s.trim()).filter(Boolean);
+    let added = 0;
+    for (const line of lines) {
+      const [rawDom, rawTok] = line.split(",").map((s) => (s || "").trim());
+      const dom = rawDom.replace(/^\*\./, "").replace(/\.$/, "");
+      if (!dom) continue;
+      const item = { domain: dom };
+      if (rawTok) item.auth_token = rawTok;
+      if (!cfDomains.some((x) => x.domain.toLowerCase() === dom.toLowerCase())) {
+        cfDomains.push(item);
+        added++;
+      }
+    }
+    $("cf-bulk-text").value = "";
+    $("cf-bulk-box").classList.add("hidden");
+    renderCFDomains();
+    toast(`已添加 ${added} 个泛域名（记得点击保存）`);
+  };
+  $("btn-cf-probe").onclick = async () => {
+    const targets = $("cf-preferred-ips").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+    if (!targets.length) return toast("请先填写优选 CF 域名或 IP", "err");
+    $("cf-probe-summary").textContent = "正在并发 TCP+TLS 测速...";
+    $("cf-probe-results").innerHTML = "";
+    try {
+      const sniDom = $("cf-domain").value.trim() || cfDomains[0]?.domain || "";
+      const d = await api("/api/tools/cf-probe", {
+        method: "POST",
+        body: { targets, sni: sniDom ? `probe.${sniDom.replace(/^\*\./, "")}` : "" },
+      });
+      const res = d.results || [];
+      const okCount = res.filter((r) => r.ok).length;
+      $("cf-probe-summary").textContent = `完成：${okCount}/${res.length} 可达（已按延迟排序）`;
+      $("cf-probe-results").innerHTML = res.map((r) =>
+        `<span class="pill ${r.ok ? "ok" : "err"} mono" title="${esc(r.error || "OK")}">${esc(r.target)} ${r.ok ? r.latency_ms + "ms" : "超时"}</span>`
+      ).join("");
+    } catch (e) {
+      $("cf-probe-summary").textContent = "";
+      toast(e.message, "err");
+    }
+  };
+
+  async function saveCFConfig(restart) {
+    if (!kotCfg) await loadConfig();
+    const prefs = $("cf-preferred-ips").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+    const cf = {
+      enabled: $("cf-enabled").checked,
+      auto_select_ip: $("cf-auto-select").checked,
+      domain: $("cf-domain").value.trim(),
+      auth_token: $("cf-auth-token").value.trim(),
+      auth_header: $("cf-auth-header").value.trim(),
+      host_format: $("cf-host-format").value,
+      preferred_ips: prefs,
+      domains: cfDomains,
+    };
+    const next = Object.assign({}, kotCfg, {
+      xhttp: Object.assign({}, kotCfg.xhttp || {}, {
+        path: $("cf-xhttp-path").value.trim(),
+        cf_dynamic: cf,
+      }),
+    });
+    try {
+      const r = await api("/api/config", { method: "PUT", body: { config: next, restart } });
+      toast(r.restart_error ? `已保存，但热重载失败: ${r.restart_error}` : (restart ? "CF 配置已保存并热重载" : "CF 配置已保存"), r.restart_error ? "err" : "ok");
+      loadConfig(); refreshStatus();
+    } catch (e) { toast(e.message, "err"); }
+  }
+  $("btn-save-cf-only").onclick = () => saveCFConfig(false);
+  $("btn-save-cf-restart").onclick = () => saveCFConfig(true);
 
   // Node modal
   async function openNodeModal(idx) {
@@ -414,6 +556,12 @@
     $("node-max-bw").value = ep?.kcp?.max_bandwidth_mbps || "";
     $("node-stripe").value = ep?.stripe_conns !== undefined && ep?.stripe_conns !== null ? String(ep.stripe_conns) : "";
     $("node-sni").value = ep?.tls?.sni || "";
+    $("node-xhttp-path").value = ep?.xhttp?.path || "";
+    const ncf = ep?.xhttp?.cf_dynamic;
+    $("node-cf-mode").value = ncf?.enabled === true ? "on" : (ncf?.enabled === false ? "off" : "inherit");
+    $("node-cf-domain").value = ncf?.domain || "";
+    $("node-cf-token").value = ncf?.auth_token || "";
+    $("node-cf-prefs").value = (ncf?.preferred_ips || []).join(", ");
     $("node-modal").classList.remove("hidden");
   }
   const closeNode = () => $("node-modal").classList.add("hidden");
@@ -443,6 +591,26 @@
     if ($("node-http").value.trim()) ep.http = { listen: $("node-http").value.trim() }; else delete ep.http;
     if ($("node-socks5").value.trim()) ep.socks5 = { listen: $("node-socks5").value.trim() }; else delete ep.socks5;
     if ($("node-vless").value.trim()) ep.vless = { listen: $("node-vless").value.trim(), uuid: $("node-uuid").value.trim() }; else delete ep.vless;
+    const xPath = $("node-xhttp-path").value.trim();
+    const cfMode = $("node-cf-mode").value;
+    const cfDom = $("node-cf-domain").value.trim();
+    const cfTok = $("node-cf-token").value.trim();
+    const cfPrefs = $("node-cf-prefs").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+    if (xPath || cfMode !== "inherit" || cfDom || cfTok || cfPrefs.length) {
+      const xhttpObj = Object.assign({}, base.xhttp || {});
+      if (xPath) xhttpObj.path = xPath; else delete xhttpObj.path;
+      const cfObj = Object.assign({}, xhttpObj.cf_dynamic || {});
+      if (cfMode === "on") cfObj.enabled = true;
+      else if (cfMode === "off") cfObj.enabled = false;
+      else delete cfObj.enabled;
+      if (cfDom) cfObj.domain = cfDom; else delete cfObj.domain;
+      if (cfTok) cfObj.auth_token = cfTok; else delete cfObj.auth_token;
+      if (cfPrefs.length) cfObj.preferred_ips = cfPrefs; else delete cfObj.preferred_ips;
+      if (Object.keys(cfObj).length) xhttpObj.cf_dynamic = cfObj; else delete xhttpObj.cf_dynamic;
+      ep.xhttp = xhttpObj;
+    } else {
+      delete ep.xhttp;
+    }
     try {
       await api(idx >= 0 ? `/api/endpoints/${idx}` : "/api/endpoints", { method: idx >= 0 ? "PUT" : "POST", body: { endpoint: ep, group: $("node-group").value.trim() } });
       closeNode(); toast("节点已保存"); loadConfig(); refreshStatus();
