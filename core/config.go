@@ -529,6 +529,7 @@ type AppSettings struct {
 	AndroidVPNMTU       int                `json:"android_vpn_mtu"`
 	AndroidDNS          string             `json:"android_dns"`
 	PreferSystemProxyOn bool               `json:"prefer_system_proxy"`
+	FakeIPMigrated      bool               `json:"fake_ip_migrated,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -679,7 +680,7 @@ func DefaultKotConfig() KotConfig {
 		DNS: DNSConfig{
 			Enabled:      boolPtr(true),
 			Listen:       DefaultDNSListen,
-			FakeIP:       boolPtr(false),
+			FakeIP:       boolPtr(runtime.GOOS == "android" || runtime.GOOS == "ios"),
 			FakeIPRange:  "198.18.0.0/15",
 			Direct:       []string{"223.5.5.5:53", "119.29.29.29:53"},
 			Proxy:        []string{"https://1.1.1.1/dns-query", "8.8.8.8:53"},

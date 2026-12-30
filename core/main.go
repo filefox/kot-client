@@ -43,6 +43,16 @@ func main() {
 		_ = SaveAppSettings(*dataDir, ds)
 	}
 	kc, _, exists, _ := LoadKotConfig(ds.KotConfigPath)
+	if (runtime.GOOS == "android" || runtime.GOOS == "ios") && !ds.FakeIPMigrated {
+		ds.FakeIPMigrated = true
+		if exists && (kc.DNS.FakeIP == nil || !*kc.DNS.FakeIP) {
+			kc.DNS.FakeIP = boolPtr(true)
+			if _, serr := SaveKotConfig(ds.KotConfigPath, kc); serr == nil {
+				logs.Add("kotctl", "enabled DNS FakeIP for faster mobile webpage opening")
+			}
+		}
+		_ = SaveAppSettings(*dataDir, ds)
+	}
 
 	var tunBridge *TunBridge
 	if *tunSock != "" {
