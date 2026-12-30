@@ -138,6 +138,7 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/control/sysproxy", s.handleSysProxy)
 	mux.HandleFunc("/api/control/transport", s.handleTransport)
 	mux.HandleFunc("/api/control/active-node", s.handleActiveNode)
+	mux.HandleFunc("/api/control/wait-ready", s.handleWaitReady)
 	mux.HandleFunc("/api/tun/detach", s.handleTunDetach)
 
 	mux.HandleFunc("/api/settings", s.handleSettings)
@@ -607,6 +608,145 @@ func (s *ControlServer) handleTunDetach(w http.ResponseWriter, r *http.Request) 
 		s.tunBridge.Detach()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func normalizeLoopbackAddr(addr string) string {
+	a := strings.TrimSpace(addr)
+	if a == "" {
+		return DefaultMixedListen
+	}
+	if strings.HasPrefix(a, "0.0.0.0:") {
+		return "127.0.0.1:" + strings.TrimPrefix(a, "0.0.0.0:")
+	}
+	if strings.HasPrefix(a, "[::]:") {
+		return "127.0.0.1:" + strings.TrimPrefix(a, "[::]:")
+	}
+	return a
+}
+
+// handleWaitReady actively probes connectivity through kot's live mixed inbound
+// so Android only attaches VpnService / system proxy after the tunnel is really up.
+func (s *ControlServer) handleWaitReady(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		TimeoutMs int `json:"timeout_ms"`
+	}
+	_ = decodeJSON(r, &body)
+	timeout := time.Duration(body.TimeoutMs) * time.Millisecond
+	if timeout < 2*time.Second || timeout > 30*time.Second {
+		timeout = 12 * time.Second
+	}
+
+	ds := s.Settings()
+	kc, _ := s.KotConfig()
+	if s.sup.Status(ds.KotBinaryPath).State != StateRunning {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "kot 核心未运行"})
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(kc.Routing.Mode), "direct") {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "direct", "latency_ms": 1})
+		return
+	}
+
+	mixedAddr := normalizeLoopbackAddr(s.sup.ActualMixedListen(kc.Mixed.Listen))
+	providerAddr := s.sup.ActualProviderListen(kc.ClashProvider.Listen)
+	var auth *proxy.Auth
+	if kc.Mixed.Username != "" {
+		auth = &proxy.Auth{User: kc.Mixed.Username, Password: kc.Mixed.Password}
+	}
+	testURL := strings.TrimSpace(ds.DelayTestURL)
+	if testURL == "" {
+		testURL = "http://cp.cloudflare.com/generate_204"
+	}
+
+	start := time.Now()
+	deadline := start.Add(timeout)
+	lastErr := "连接超时"
+	for time.Now().Before(deadline) {
+		if r.Context().Err() != nil {
+			lastErr = "已取消"
+			break
+		}
+		if s.sup.Status(ds.KotBinaryPath).State != StateRunning {
+			lastErr = "kot 核心已退出"
+			break
+		}
+		// Fast path: if kot already has a healthy active tunnel slot, succeed immediately.
+		if tel := s.sup.FetchTelemetry(providerAddr); tel != nil {
+			for _, ep := range tel.Endpoints {
+				if ep.HealthySlots > 0 {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"ok":         true,
+						"transport":  ep.Transport,
+						"endpoint":   ep.Name,
+						"latency_ms": max(1, time.Since(start).Milliseconds()),
+					})
+					return
+				}
+			}
+		}
+
+		// Active probe: force kot to dial and establish a live tunnel session now.
+		rem := time.Until(deadline)
+		if rem > 6*time.Second {
+			rem = 6 * time.Second
+		}
+		if rem < 500*time.Millisecond {
+			rem = 500 * time.Millisecond
+		}
+		d, derr := proxy.SOCKS5("tcp", mixedAddr, auth, &net.Dialer{Timeout: rem})
+		if derr != nil {
+			lastErr = derr.Error()
+			time.Sleep(350 * time.Millisecond)
+			continue
+		}
+		pctx, cancel := context.WithTimeout(r.Context(), rem)
+		tr := &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(cctx context.Context, network, addr string) (net.Conn, error) {
+				if cd, ok := d.(proxy.ContextDialer); ok {
+					return cd.DialContext(cctx, network, addr)
+				}
+				return d.Dial(network, addr)
+			},
+		}
+		cli := &http.Client{
+			Transport:     tr,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		req, _ := http.NewRequestWithContext(pctx, http.MethodGet, testURL, nil)
+		resp, err := cli.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			cancel()
+			tr.CloseIdleConnections()
+			if resp.StatusCode < 500 {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":          true,
+					"status_code": resp.StatusCode,
+					"latency_ms":  max(1, time.Since(start).Milliseconds()),
+				})
+				return
+			}
+			lastErr = fmt.Sprintf("探测返回 HTTP %d", resp.StatusCode)
+		} else {
+			cancel()
+			tr.CloseIdleConnections()
+			lastErr = err.Error()
+		}
+		if time.Until(deadline) > 400*time.Millisecond {
+			time.Sleep(350 * time.Millisecond)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         false,
+		"error":      lastErr,
+		"latency_ms": max(1, time.Since(start).Milliseconds()),
+	})
 }
 
 func (s *ControlServer) handleActiveNode(w http.ResponseWriter, r *http.Request) {

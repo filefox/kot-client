@@ -551,3 +551,25 @@ func TestRawPrivCachePersistsAndResetsOnRootToggle(t *testing.T) {
 		t.Fatalf("expected toggling android_use_root to clear raw priv cache, got code=%d settings=%+v", rec2.Code, srv.Settings())
 	}
 }
+
+func TestWaitReadyFailsWhenCoreStopped(t *testing.T) {
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/control/wait-ready", bytes.NewReader([]byte(`{"timeout_ms":2000}`))))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 JSON, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.OK || out.Error == "" {
+		t.Fatalf("expected ok=false when core stopped, got %s", rec.Body.String())
+	}
+}

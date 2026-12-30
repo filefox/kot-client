@@ -239,17 +239,20 @@
     $("sidebar-status-text").textContent = vpnPending ? "VPN 未挂载" : (running ? "运行中" : "已停止");
     $("mobile-status-dot").className = `mobile-brand-dot ${fullyConnected ? "running" : ""}`;
 
-    $("btn-start-stop-label").textContent = vpnPending ? "开启 VPN" : (running ? "停止" : "启动");
-    $("btn-start-stop").className = vpnPending ? "btn btn-primary" : (running ? "btn btn-danger" : "btn btn-primary");
-    $("hero-state-badge").className = `hero-badge ${fullyConnected ? "running" : ""}`;
-    $("hero-state-badge").textContent = vpnPending ? "VPN 未挂载" : (running ? "已连接" : (core.state === "error" ? "错误" : "待机中"));
+    if (!powerBusy) {
+      $("btn-start-stop-label").textContent = vpnPending ? "开启 VPN" : (running ? "停止" : "启动");
+      $("btn-start-stop").className = vpnPending ? "btn btn-primary" : (running ? "btn btn-danger" : "btn btn-primary");
+      $("hero-state-badge").className = `hero-badge ${fullyConnected ? "running" : ""}`;
+      $("hero-state-badge").textContent = vpnPending ? "VPN 未挂载" : (running ? "已连接" : (core.state === "error" ? "错误" : "待机中"));
 
-    $("mobile-hero-ring").className = `hero-ring ${fullyConnected ? "connected" : ""}`;
-    $("btn-mobile-power").className = `hero-power ${fullyConnected ? "connected" : ""}`;
-    $("mobile-power-label").textContent = vpnPending ? "开启 VPN" : (running ? "已连接" : "点击连接");
+      $("mobile-hero-ring").className = `hero-ring ${fullyConnected ? "connected" : ""}`;
+      $("btn-mobile-power").className = `hero-power ${fullyConnected ? "connected" : ""}`;
+      $("mobile-power-label").textContent = vpnPending ? "开启 VPN" : (running ? "已连接" : "点击连接");
 
+      const activeTx = tel?.endpoints?.[0]?.transport || cs.transport || "auto";
+      $("mobile-hero-meta").textContent = running ? `${activeTx} · ${tun_active ? "VPN TUN" : (vpnPending ? "核心已就绪 · 待开启 VPN" : "代理模式")}` : "kot v3.0.0 · 待机";
+    }
     const activeTx = tel?.endpoints?.[0]?.transport || cs.transport || "auto";
-    $("mobile-hero-meta").textContent = running ? `${activeTx} · ${tun_active ? "VPN TUN" : (vpnPending ? "核心已就绪 · 待开启 VPN" : "代理模式")}` : "kot v3.0.0 · 待机";
 
     document.querySelectorAll("#mode-switch button").forEach((b) => b.classList.toggle("active", b.dataset.mode === cs.mode));
     document.querySelectorAll("#tx-switch button").forEach((b) => b.classList.toggle("active", b.dataset.tx === cs.transport));
@@ -569,10 +572,13 @@
   $("node-search").oninput = renderStatus;
 
   // Controls
+  let powerBusy = false;
   async function toggleStartStop() {
+    if (powerBusy) return;
     const running = state?.core?.state === "running";
     const isAndroidVpn = platformName === "android" && state?.settings?.android_proxy_mode === "vpn";
     const vpnOn = !isAndroidVpn || !!(state?.tun_active || (window.KotAndroid?.isVpnRunning ? window.KotAndroid.isVpnRunning() : false));
+    powerBusy = true;
     try {
       if (running && vpnOn) {
         if (window.KotAndroid?.stopVpn) window.KotAndroid.stopVpn();
@@ -580,19 +586,33 @@
         await api("/api/control/stop", { method: "POST" });
         toast("已停止");
       } else {
+        $("btn-start-stop-label").textContent = "连接中...";
+        $("mobile-power-label").textContent = "连接中...";
+        $("mobile-hero-meta").textContent = isAndroidVpn ? "正在验证节点连通性，成功后开启 VPN..." : "正在启动...";
         if (!running) {
           await api("/api/control/start", { method: "POST" });
         }
         if (isAndroidVpn) {
+          // Only attach Android VpnService / system proxy after kot establishes a real connection.
+          const wr = await api("/api/control/wait-ready", { method: "POST", body: { timeout_ms: 12000 } });
+          if (!wr?.ok) {
+            toast(`连接失败，未开启 VPN：${wr?.error || "节点无响应"}`, "err");
+            return;
+          }
           const mtu = state?.settings?.android_vpn_mtu || 1500;
           const bypass = state?.settings?.android_bypass_lan !== false;
           if (window.KotAndroid?.startVpn) window.KotAndroid.startVpn(mtu, bypass);
           else if (window.__TAURI__?.core?.invoke) await tauriInvoke("android_vpn_start", { mtu, bypassLan: bypass });
+          toast(`连接成功 (${wr.latency_ms || 0}ms)，已开启 VPN`);
+        } else {
+          toast("已启动");
         }
-        toast(running ? "正在连接 VPN..." : "已启动");
       }
     } catch (e) { toast(e.message, "err"); }
-    refreshStatus();
+    finally {
+      powerBusy = false;
+      refreshStatus();
+    }
   }
   $("btn-start-stop").onclick = toggleStartStop;
   $("btn-mobile-power").onclick = toggleStartStop;
