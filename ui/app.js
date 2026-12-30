@@ -8,6 +8,7 @@
     if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(2)} MB`;
     return `${(n / 1024 ** 3).toFixed(2)} GB`;
   };
+  const fmtSpeed = (bps) => `${fmtBytes(Math.max(0, bps || 0))}/s`;
   const intOrZero = (val) => {
     const n = parseInt(String(val ?? "").trim(), 10);
     return Number.isFinite(n) && n > 0 ? n : 0;
@@ -26,8 +27,16 @@
   let kotCfg = null;
   let kotRaw = "";
   let cfDomains = [];
+  let activeGroupFilter = "ALL";
   let logEntries = [];
   let logSource = null;
+  let logPaused = false;
+
+  // Live speed sparkline history (30 samples)
+  const MAX_PTS = 30;
+  const rxHist = new Array(MAX_PTS).fill(0);
+  const txHist = new Array(MAX_PTS).fill(0);
+  let lastBytesSample = null;
 
   const tauriInvoke = async (cmd, args = {}) => {
     const fn = window.__TAURI__?.core?.invoke;
@@ -40,7 +49,7 @@
     el.className = `toast ${kind}`;
     el.textContent = msg;
     $("toast-container").appendChild(el);
-    setTimeout(() => el.remove(), kind === "err" ? 4200 : 2400);
+    setTimeout(() => el.remove(), kind === "err" ? 4200 : 2200);
   }
 
   async function api(path, opts = {}) {
@@ -72,25 +81,43 @@
         if (info.platform) platformName = info.platform;
       }
     } catch {}
-    if (platformName === "android") {
-      document.body.classList.add("platform-android");
-    }
+    if (platformName === "android") document.body.classList.add("platform-android");
   }
 
-  // Theme
-  if (localStorage.getItem("kot_theme") === "light") document.body.classList.add("light");
-  $("btn-theme").onclick = () => {
-    document.body.classList.toggle("light");
-    localStorage.setItem("kot_theme", document.body.classList.contains("light") ? "light" : "dark");
-  };
+  // Theme: auto (follows OS prefers-color-scheme) | light | dark
+  const themeOrder = ["auto", "light", "dark"];
+  const themeIcons = { auto: "◐", light: "☀", dark: "☾" };
+  const themeLabels = { auto: "跟随系统（自动）", light: "浅色", dark: "深色" };
+  const mediaLight = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  let themeMode = localStorage.getItem("kot_theme_mode") || "auto";
+  if (!themeOrder.includes(themeMode)) themeMode = "auto";
 
-  // Tabs
+  function applyTheme() {
+    const isLight = themeMode === "light" || (themeMode === "auto" && !!mediaLight?.matches);
+    document.body.classList.toggle("light", isLight);
+    const icon = themeIcons[themeMode] || "◐";
+    const tip = `主题：${themeLabels[themeMode]}（点击切换）`;
+    ["theme-icon", "theme-icon-top"].forEach((id) => { if ($(id)) $(id).textContent = icon; });
+    ["btn-theme", "btn-theme-top"].forEach((id) => { if ($(id)) $(id).title = tip; });
+  }
+  function cycleTheme() {
+    themeMode = themeOrder[(themeOrder.indexOf(themeMode) + 1) % themeOrder.length];
+    localStorage.setItem("kot_theme_mode", themeMode);
+    applyTheme();
+    toast(`主题：${themeLabels[themeMode]}`);
+  }
+  applyTheme();
+  mediaLight?.addEventListener?.("change", () => { if (themeMode === "auto") applyTheme(); });
+  $("btn-theme").onclick = cycleTheme;
+  $("btn-theme-top").onclick = cycleTheme;
+
+  // Navigation Tabs
   const titles = {
-    dashboard: ["运行总览", "kot v3.0.0 多传输自主代理（Fake-TCP / UDP-H3 / XHTTP）"],
-    nodes: ["节点管理", "支持 kot:// 链接导入导出、多端口范围与单节点参数覆写"],
-    routing: ["分流与均衡", "直接配置 kot v3.0.0 内置规则、FakeIP DNS 与信道感知均衡器"],
-    settings: ["全局设置", "传输模式、PQ TLS 1.3 指纹、StreamFEC 与平台选项"],
-    logs: ["实时日志", "统一查看 kot 核心、kotctl 与 Android TUN 桥接日志"],
+    dashboard: ["运行总览", "多传输自主代理 · 自动回退与规则分流控制台"],
+    nodes: ["节点管理", "支持 kot:// 导入导出、分组筛选与行内 Tier 切换"],
+    routing: ["分流规则", "支持导入 Clash YAML/文本规则、FakeIP DNS 与负载均衡"],
+    settings: ["系统设置", "常规选项、传输与 KCP 调优、Cloudflare 泛域名与原始 YAML"],
+    logs: ["实时日志", "统一查看 kot 核心、kotctl 控制端与 TUN 桥接输出"],
   };
   function switchTab(tab) {
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
@@ -105,18 +132,66 @@
     if (tab === "logs") renderLogs();
   }
   document.querySelectorAll(".nav-item").forEach((b) => b.onclick = () => switchTab(b.dataset.tab));
-  $("btn-goto-nodes").onclick = () => switchTab("nodes");
-  $("btn-dash-add-node").onclick = () => { switchTab("nodes"); setTimeout(() => openNodeModal(-1), 60); };
+  $("btn-dash-add-node").onclick = () => { switchTab("nodes"); setTimeout(() => openNodeModal(-1), 50); };
+  $("btn-empty-add").onclick = () => openNodeModal(-1);
   $("btn-dash-import-uri").onclick = () => $("uri-modal").classList.remove("hidden");
 
+  // Settings Subtabs
+  document.querySelectorAll("#settings-subtabs .subtab").forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll("#settings-subtabs .subtab").forEach((x) => x.classList.toggle("active", x === btn));
+      document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${btn.dataset.subtab}`));
+    };
+  });
+
+  // Copy helpers
   document.querySelectorAll("[data-copy]").forEach((btn) => {
     btn.onclick = async () => {
       try {
         await navigator.clipboard.writeText($(btn.dataset.copy).textContent.trim());
-        toast("已复制");
+        toast("已复制到剪贴板");
       } catch { toast("复制失败", "err"); }
     };
   });
+
+  // Live Sparkline Chart
+  function updateSpeedChart(txBytes, rxBytes) {
+    const now = Date.now();
+    let rxBps = 0, txBps = 0;
+    if (lastBytesSample && now > lastBytesSample.ts) {
+      const dt = (now - lastBytesSample.ts) / 1000;
+      rxBps = Math.max(0, (rxBytes - lastBytesSample.rx) / dt);
+      txBps = Math.max(0, (txBytes - lastBytesSample.tx) / dt);
+    }
+    lastBytesSample = { ts: now, tx: txBytes, rx: rxBytes };
+    rxHist.push(rxBps); rxHist.shift();
+    txHist.push(txBps); txHist.shift();
+
+    $("spd-rx").textContent = fmtSpeed(rxBps);
+    $("spd-tx").textContent = fmtSpeed(txBps);
+    $("mobile-hero-speed").textContent = `↓ ${fmtSpeed(rxBps)} · ↑ ${fmtSpeed(txBps)}`;
+
+    const maxV = Math.max(1024, ...rxHist, ...txHist) * 1.15;
+    const W = 600, H = 92;
+    const mkPath = (arr) => arr.map((v, i) => {
+      const x = (i / (MAX_PTS - 1)) * W;
+      const y = H - Math.min(H - 3, (v / maxV) * (H - 8));
+      return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    const rxLine = mkPath(rxHist);
+    const txLine = mkPath(txHist);
+    $("chart-rx-line").setAttribute("d", rxLine);
+    $("chart-rx-area").setAttribute("d", `${rxLine} L${W},${H} L0,${H} Z`);
+    $("chart-tx-line").setAttribute("d", txLine);
+    $("chart-tx-area").setAttribute("d", `${txLine} L${W},${H} L0,${H} Z`);
+  }
+
+  function latencyClass(ms, ok) {
+    if (!ok) return "err";
+    if (ms < 120) return "ok";
+    if (ms < 300) return "warn";
+    return "err";
+  }
 
   async function refreshStatus() {
     try {
@@ -129,15 +204,21 @@
     if (!state) return;
     const { env, core, telemetry: tel, config_summary: cs, settings: ds, endpoints, latencies, tun_active } = state;
     const running = core.state === "running";
-    $("sidebar-version").textContent = core.version_tag ? `Core ${core.version_tag}` : (state.version || "v0.3.0").replace(/^kotctl\s*/, "");
+
+    $("sidebar-version").textContent = core.version_tag || "v3.0.0";
     $("sidebar-status").className = `status-chip ${running ? "running" : ""}`;
     $("sidebar-status-text").textContent = running ? "运行中" : "已停止";
-    $("btn-start-stop").textContent = running ? "停止" : "启动";
-    $("btn-start-stop").className = running ? "btn btn-danger" : "btn btn-primary";
+    $("mobile-status-dot").className = `mobile-brand-dot ${running ? "running" : ""}`;
 
-    const mp = $("btn-mobile-power");
-    mp.className = `hero-power ${running ? "connected" : ""}`;
+    $("btn-start-stop-label").textContent = running ? "停止" : "启动";
+    $("btn-start-stop").className = running ? "btn btn-danger" : "btn btn-primary";
+    $("hero-state-badge").className = `hero-badge ${running ? "running" : ""}`;
+    $("hero-state-badge").textContent = running ? "已连接" : (core.state === "error" ? "错误" : "待机中");
+
+    $("mobile-hero-ring").className = `hero-ring ${running ? "connected" : ""}`;
+    $("btn-mobile-power").className = `hero-power ${running ? "connected" : ""}`;
     $("mobile-power-label").textContent = running ? "已连接" : "点击连接";
+
     const activeTx = tel?.endpoints?.[0]?.transport || cs.transport || "auto";
     $("mobile-hero-meta").textContent = running ? `${activeTx} · ${tun_active ? "VPN TUN" : "代理模式"}` : "kot v3.0.0 · 待机";
 
@@ -145,118 +226,137 @@
     document.querySelectorAll("#tx-switch button").forEach((b) => b.classList.toggle("active", b.dataset.tx === cs.transport));
     $("top-sysproxy").checked = !!cs.sysproxy;
 
-    $("kpi-core-state").textContent = running ? "运行中" : (core.found ? (core.state === "error" ? "错误" : "已停止") : "缺失核心");
-    $("kpi-core-meta").textContent = core.pid ? `${core.version_tag || ""} PID ${core.pid}${core.running_as_root ? " · Root" : ""}` : (core.error || core.binary_path || "未发现 kot 二进制");
+    updateSpeedChart(tel?.tx_bytes || 0, tel?.rx_bytes || 0);
+    $("kpi-core-meta").textContent = core.pid ? `PID ${core.pid}${core.running_as_root ? " · Root" : ""}` : (core.error || "未启动");
     $("kpi-transport").textContent = activeTx;
     const firstEp = tel?.endpoints?.[0];
-    $("kpi-transport-meta").textContent = firstEp ? `Tier-${firstEp.transport_tier || "?"} · 端口 ${firstEp.active_port || "-"} · MTU ${firstEp.adaptive_mtu || "-"}` : `策略: ${cs.transport || "auto"}`;
+    $("kpi-transport-meta").textContent = firstEp
+      ? `Tier-${firstEp.transport_tier || "?"} · :${firstEp.active_port || "-"} · MTU ${firstEp.adaptive_mtu || "-"} · FEC ${firstEp.active_fec_pct || 0}%`
+      : `策略 ${cs.transport || "auto"}`;
     $("kpi-streams").innerHTML = `${tel?.active_streams ?? 0} <span class="unit">流</span>`;
-    $("kpi-traffic").textContent = `Tx ${fmtBytes(tel?.tx_bytes)} · Rx ${fmtBytes(tel?.rx_bytes)}`;
+    $("kpi-traffic").textContent = `↑ ${fmtBytes(tel?.tx_bytes)} · ↓ ${fmtBytes(tel?.rx_bytes)}`;
 
     const rt = tel?.routing;
-    $("kpi-routing-count").textContent = String(cs.rule_count || 0);
-    $("kpi-routing-meta").textContent = rt ? `直连 ${rt.direct_count} · 代理 ${rt.proxy_count} · 拦截 ${rt.block_count}` : `模式: ${cs.mode} · 均衡: ${cs.balancer}`;
-
+    $("kpi-routing-count").innerHTML = `${cs.rule_count || 0} <span class="unit">条</span>`;
+    $("kpi-routing-meta").textContent = rt ? `直连 ${rt.direct_count} · 代理 ${rt.proxy_count} · 拦截 ${rt.block_count}` : `${cs.mode} · ${cs.balancer}`;
+    $("nav-node-count").textContent = String((endpoints || []).length);
+    $("nav-rule-count").textContent = String(cs.rule_count || 0);
     $("qp-mixed").textContent = cs.mixed_listen || "未启用";
     $("qp-dns").textContent = cs.dns_listen || "未启用";
-    $("nav-node-count").textContent = String((endpoints || []).length);
 
     $("pill-platform").className = "pill ok";
     $("pill-platform").textContent = env.os;
     $("pill-core-ver").className = `pill ${core.found ? (core.update_recommended ? "warn" : "ok") : "err"}`;
-    $("pill-core-ver").textContent = core.found ? (core.version_tag || "已就绪") : "缺核心";
+    $("pill-core-ver").textContent = core.found ? (core.version_tag || "就绪") : "缺核心";
     $("pill-priv").className = `pill ${env.is_admin || env.root_available ? "ok" : ""}`;
-    $("pill-priv").textContent = env.is_admin ? "Root/Admin" : (env.root_available ? "Root 可用" : "免特权模式");
+    $("pill-priv").textContent = env.is_admin ? "Admin/Root" : (env.root_available ? "Root 可用" : "免特权");
     $("pill-tun").className = `pill ${tun_active ? "ok" : ""}`;
     $("pill-tun").textContent = tun_active ? "TUN 活跃" : "TUN 待机";
     $("pill-cf").className = `pill ${cs.cf_enabled ? "ok" : ""}`;
-    $("pill-cf").textContent = cs.cf_enabled ? `CF ${cs.cf_domain_count || 0}域/${cs.cf_preferred_count || 0}优` : "CF 未启用";
+    $("pill-cf").textContent = cs.cf_enabled ? `CF ${cs.cf_domain_count || 0}域/${cs.cf_preferred_count || 0}优` : "CF 关";
 
     const banners = [];
-    if (!core.found) {
-      banners.push(`<div class="banner warn"><span>未检测到 <code>kot</code> 核心（推荐 ${esc(core.recommended_version)}），请放在程序目录或在「设置」指定路径。</span></div>`);
-    } else if (core.is_legacy_core || core.update_recommended) {
-      banners.push(`<div class="banner warn"><span>检测到旧版核心 ${esc(core.version_tag || "legacy")}，建议升级到 <strong>kot ${esc(core.recommended_version)}</strong> 以启用完整 3 层传输回退与内置分流。</span></div>`);
-    }
-    if (env.os === "windows" && !env.is_admin && cs.transport === "faketcp") {
-      banners.push(`<div class="banner warn"><span>Windows Fake-TCP 模式需要管理员权限 + WinDivert 或 Npcap。切换为 <code>auto</code> 可自动回退免特权 UDP-H3 / XHTTP。</span></div>`);
-    }
-    if (env.os === "android" && !env.root_available && cs.transport === "faketcp") {
-      banners.push(`<div class="banner info"><span>当前设备无 Root，建议将传输模式设为 <code>auto</code> 或 <code>udp</code>，即可免 Root 稳定运行。</span></div>`);
-    }
+    if (!core.found) banners.push(`<div class="banner warn">未检测到 <code>kot</code> 核心（推荐 ${esc(core.recommended_version)}），请检查路径。</div>`);
+    else if (core.is_legacy_core || core.update_recommended) banners.push(`<div class="banner warn">当前核心为旧版 ${esc(core.version_tag || "legacy")}，建议升级至 <strong>kot ${esc(core.recommended_version)}</strong>。</div>`);
+    if (env.os === "windows" && !env.is_admin && cs.transport === "faketcp") banners.push(`<div class="banner warn">Windows Fake-TCP 需要管理员权限与 WinDivert/Npcap，切换「自动 T1→T3」可免特权回退。</div>`);
+    if (env.os === "android" && !env.root_available && cs.transport === "faketcp") banners.push(`<div class="banner info">当前设备无 Root，建议切换「自动 T1→T3」或「T2 UDP-H3」。</div>`);
     $("banners").innerHTML = banners.join("");
 
-    // Telemetry map
+    // Telemetry lookup
     const telMap = {};
     (tel?.endpoints || []).forEach((e) => { telMap[e.name] = e; });
 
-    // Dashboard telemetry table
-    const dtb = $("dash-nodes-body");
+    // Dashboard Node Cards Grid
+    const grid = $("dash-nodes-grid");
     if (!endpoints || !endpoints.length) {
-      dtb.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无节点，点击「导入 kot://」或「+ 节点」开始</td></tr>`;
+      grid.innerHTML = `<div class="empty-state"><p>暂无可用节点</p><button class="btn btn-primary btn-sm" id="btn-empty-add-dyn">立即添加或导入 kot://</button></div>`;
+      $("btn-empty-add-dyn").onclick = () => openNodeModal(-1);
     } else {
-      dtb.innerHTML = endpoints.map((ep, i) => {
+      grid.innerHTML = endpoints.map((ep, i) => {
         const te = telMap[ep.name];
         const lp = latencies?.[ep.name];
-        const txBadge = te ? `<span class="badge-mini">${esc(te.transport || "ok")} :${te.active_port || "-"}</span>${te.native_datagram ? `<span class="badge-mini">UDP</span>` : ""}` : `<span class="muted">${esc(ep.transport || cs.transport || "auto")}</span>`;
-        const srttTxt = te && te.healthy_slots > 0
-          ? `${te.srtt_ms}ms · ${(te.loss_pct || 0).toFixed(1)}% · FEC ${te.active_fec_pct || 0}%`
-          : (lp ? (lp.ok ? `${lp.latency_ms}ms (${lp.method})` : "超时") : "未测");
-        const rateTxt = te && te.effective_mbps > 0 ? `${te.effective_mbps.toFixed(1)} Mbps` : "-";
-        return `<tr>
-          <td><strong>${esc(ep.name)}</strong>${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
-          <td class="mono">${esc(ep.server_addr)}</td>
-          <td>${txBadge}</td>
-          <td class="mono">${esc(srttTxt)}</td>
-          <td class="mono">${esc(rateTxt)}</td>
-          <td><div class="row-actions">
-            <button class="btn btn-ghost btn-sm" data-ping="${i}">测速</button>
-            <button class="btn btn-secondary btn-sm" data-export="${i}">URI</button>
-          </div></td>
-        </tr>`;
+        const latencyMs = (te && te.healthy_slots > 0 && te.srtt_ms > 0) ? te.srtt_ms : (lp?.ok ? lp.latency_ms : null);
+        const pingPill = latencyMs !== null
+          ? `<span class="pill ${latencyClass(latencyMs, true)} mono">${latencyMs}ms</span>`
+          : (lp ? `<span class="pill err">超时</span>` : `<span class="pill">未测</span>`);
+        const txText = te?.transport ? `${te.transport}${te.active_port ? " :" + te.active_port : ""}` : (ep.transport || cs.transport || "auto");
+        const detailText = te && te.healthy_slots > 0
+          ? `丢包 ${(te.loss_pct || 0).toFixed(1)}% · FEC ${te.active_fec_pct || 0}% · ${te.effective_mbps > 0 ? te.effective_mbps.toFixed(1) + " Mbps" : "-"}`
+          : (ep.server_ports?.length ? `ports: ${ep.server_ports.join(",")}` : "待连接");
+        return `<div class="node-card">
+          <div class="nc-head">
+            <div><div class="nc-name">${esc(ep.name)}</div>${ds.node_groups?.[ep.name] ? `<span class="group-tag">${esc(ds.node_groups[ep.name])}</span>` : ""}</div>
+            ${pingPill}
+          </div>
+          <div class="nc-addr mono">${esc(ep.server_addr)}</div>
+          <div class="nc-meta mono">
+            <span class="badge-mini">${esc(txText)}</span>
+            <span class="muted">${esc(detailText)}</span>
+          </div>
+          <div class="nc-actions">
+            <button class="btn btn-secondary btn-sm" data-d-ping="${i}">测速</button>
+            <button class="btn btn-ghost btn-sm" data-d-uri="${i}">复制 URI</button>
+            <button class="btn btn-ghost btn-sm" data-d-edit="${i}">编辑</button>
+          </div>
+        </div>`;
       }).join("");
-      dtb.querySelectorAll("[data-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.ping)));
-      dtb.querySelectorAll("[data-export]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.export)));
+      grid.querySelectorAll("[data-d-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.dPing)));
+      grid.querySelectorAll("[data-d-uri]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.dUri)));
+      grid.querySelectorAll("[data-d-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.dEdit)));
     }
 
-    // Nodes management table
+    // Group filter chips on Nodes tab
+    const groups = new Set(["ALL"]);
+    (endpoints || []).forEach((ep) => { if (ds.node_groups?.[ep.name]) groups.add(ds.node_groups[ep.name]); });
+    if (!groups.has(activeGroupFilter)) activeGroupFilter = "ALL";
+    $("group-filter-bar").innerHTML = [...groups].map((g) =>
+      `<button class="chip ${activeGroupFilter === g ? "active" : ""}" data-grp="${esc(g)}">${g === "ALL" ? "全部" : esc(g)}</button>`
+    ).join("");
+    $("group-filter-bar").querySelectorAll("[data-grp]").forEach((b) => b.onclick = () => { activeGroupFilter = b.dataset.grp; renderStatus(); });
+
+    // Nodes Table
+    const kw = ($("node-search")?.value || "").trim().toLowerCase();
     const ntb = $("nodes-list-body");
-    if (!endpoints || !endpoints.length) {
-      ntb.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无节点</td></tr>`;
+    const rows = (endpoints || []).map((ep, i) => ({ ep, i })).filter(({ ep }) => {
+      const grp = ds.node_groups?.[ep.name] || "";
+      if (activeGroupFilter !== "ALL" && grp !== activeGroupFilter) return false;
+      if (kw && !ep.name.toLowerCase().includes(kw) && !ep.server_addr.toLowerCase().includes(kw) && !grp.toLowerCase().includes(kw)) return false;
+      return true;
+    });
+    if (!rows.length) {
+      ntb.innerHTML = `<tr><td colspan="5" class="empty-cell">无匹配节点</td></tr>`;
     } else {
-      ntb.innerHTML = endpoints.map((ep, i) => {
+      ntb.innerHTML = rows.map(({ ep, i }) => {
         const lp = latencies?.[ep.name];
         const badges = [];
         if (ep.server_ports?.length) badges.push(`<span class="badge-mini">ports:${esc(ep.server_ports.join(","))}</span>`);
-        if (ep.stripe_conns !== undefined && ep.stripe_conns !== null) badges.push(`<span class="badge-mini">stripe:${esc(ep.stripe_conns)}</span>`);
         if (ep.kcp?.max_bandwidth_mbps) badges.push(`<span class="badge-mini">≤${ep.kcp.max_bandwidth_mbps}M</span>`);
         if (ep.xhttp?.cf_dynamic?.enabled) badges.push(`<span class="badge-mini">CF</span>`);
-        const txSel = `<select class="inline-tx-select" data-tx-idx="${i}" title="切换此节点代理方式">
+        const txSel = `<select class="inline-tx-select" data-tx-idx="${i}">
           <option value="" ${!ep.transport ? "selected" : ""}>继承(${esc(cs.transport || "auto")})</option>
           <option value="auto" ${ep.transport === "auto" ? "selected" : ""}>自动 T1→T3</option>
           <option value="faketcp" ${ep.transport === "faketcp" ? "selected" : ""}>T1 Fake-TCP</option>
           <option value="udp" ${ep.transport === "udp" ? "selected" : ""}>T2 UDP-H3</option>
           <option value="xhttp" ${ep.transport === "xhttp" ? "selected" : ""}>T3 XHTTP</option>
         </select>`;
-        const pingTxt = lp ? (lp.ok ? `${lp.latency_ms}ms` : "超时") : "未测";
+        const pingTxt = lp ? `<span class="pill ${latencyClass(lp.latency_ms, lp.ok)} mono">${lp.ok ? lp.latency_ms + "ms" : "超时"}</span>` : `<span class="pill">未测</span>`;
         return `<tr>
           <td><strong>${esc(ep.name)}</strong>${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
           <td class="mono">${esc(ep.server_addr)}</td>
           <td>${txSel} ${badges.join(" ")}</td>
-          <td class="mono">${esc(pingTxt)}</td>
+          <td>${pingTxt}</td>
           <td><div class="row-actions">
             <button class="btn btn-ghost btn-sm" data-ping="${i}">测速</button>
-            <button class="btn btn-ghost btn-sm" data-export="${i}">复制URI</button>
+            <button class="btn btn-ghost btn-sm" data-export="${i}">URI</button>
             <button class="btn btn-secondary btn-sm" data-edit="${i}">编辑</button>
             <button class="btn btn-danger btn-sm" data-del="${i}">删除</button>
           </div></td>
         </tr>`;
       }).join("");
       ntb.querySelectorAll("[data-tx-idx]").forEach((sel) => sel.onchange = async () => {
-        const idx = Number(sel.dataset.txIdx);
         try {
-          await api("/api/control/transport", { method: "POST", body: { index: idx, transport: sel.value } });
-          toast(`节点代理方式已切换为 ${sel.value || "继承全局"}`);
+          await api("/api/control/transport", { method: "POST", body: { index: Number(sel.dataset.txIdx), transport: sel.value } });
+          toast(`代理方式已切换：${sel.value || "继承全局"}`);
           loadConfig(); refreshStatus();
         } catch (err) { toast(err.message, "err"); }
       });
@@ -266,25 +366,29 @@
       ntb.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => delNode(Number(b.dataset.del)));
     }
 
-    // Balancer scores
+    // Balancer Scores
     const scEl = $("balancer-scores");
     if (rt?.scores?.length) {
-      scEl.innerHTML = rt.scores.map((sc) => `<div class="score-chip">
-        <div><strong>${esc(sc.name)}</strong> ${rt.selected === sc.name ? `<span class="pill ok">优选</span>` : ""}</div>
-        <div class="muted mono" style="margin-top:4px">评分 ${Number(sc.score || 0).toFixed(2)} · ${sc.srtt_ms || 0}ms · ${(sc.loss_pct || 0).toFixed(1)}%</div>
-      </div>`).join("");
+      const maxS = Math.max(1, ...rt.scores.map((s) => Number(s.score || 0)));
+      scEl.innerHTML = rt.scores.map((sc) => {
+        const pct = Math.max(4, Math.min(100, (Number(sc.score || 0) / maxS) * 100));
+        return `<div class="score-chip">
+          <div style="display:flex;justify-content:space-between;align-items:center"><strong>${esc(sc.name)}</strong>${rt.selected === sc.name ? `<span class="pill ok">优选</span>` : ""}</div>
+          <div class="muted mono" style="margin-top:4px">${sc.srtt_ms || 0}ms · ${(sc.loss_pct || 0).toFixed(1)}% · ${Number(sc.score || 0).toFixed(2)}</div>
+          <div class="score-bar"><i style="width:${pct.toFixed(0)}%"></i></div>
+        </div>`;
+      }).join("");
     }
   }
+  $("node-search").oninput = renderStatus;
 
+  // Controls
   async function toggleStartStop() {
     const running = state?.core?.state === "running";
     try {
       if (running) {
-        if (window.KotAndroid?.stopVpn) {
-          window.KotAndroid.stopVpn();
-        } else if (platformName === "android" && window.__TAURI__?.core?.invoke) {
-          await tauriInvoke("android_vpn_stop").catch(() => {});
-        }
+        if (window.KotAndroid?.stopVpn) window.KotAndroid.stopVpn();
+        else if (platformName === "android" && window.__TAURI__?.core?.invoke) await tauriInvoke("android_vpn_stop").catch(() => {});
         await api("/api/control/stop", { method: "POST" });
         toast("已停止");
       } else {
@@ -292,11 +396,8 @@
         if (platformName === "android" && state?.settings?.android_proxy_mode === "vpn") {
           const mtu = state.settings.android_vpn_mtu || 1500;
           const bypass = state.settings.android_bypass_lan !== false;
-          if (window.KotAndroid?.startVpn) {
-            window.KotAndroid.startVpn(mtu, bypass);
-          } else if (window.__TAURI__?.core?.invoke) {
-            await tauriInvoke("android_vpn_start", { mtu, bypassLan: bypass });
-          }
+          if (window.KotAndroid?.startVpn) window.KotAndroid.startVpn(mtu, bypass);
+          else if (window.__TAURI__?.core?.invoke) await tauriInvoke("android_vpn_start", { mtu, bypassLan: bypass });
         }
         toast("已启动");
       }
@@ -306,17 +407,13 @@
   $("btn-start-stop").onclick = toggleStartStop;
   $("btn-mobile-power").onclick = toggleStartStop;
 
-  document.querySelectorAll("#mode-switch button").forEach((b) => {
-    b.onclick = async () => {
-      try { await api("/api/control/mode", { method: "POST", body: { mode: b.dataset.mode } }); toast("模式已切换"); refreshStatus(); }
-      catch (e) { toast(e.message, "err"); }
-    };
+  document.querySelectorAll("#mode-switch button").forEach((b) => b.onclick = async () => {
+    try { await api("/api/control/mode", { method: "POST", body: { mode: b.dataset.mode } }); toast("分流模式已切换"); refreshStatus(); }
+    catch (e) { toast(e.message, "err"); }
   });
-  document.querySelectorAll("#tx-switch button").forEach((b) => {
-    b.onclick = async () => {
-      try { await api("/api/control/transport", { method: "POST", body: { transport: b.dataset.tx } }); toast(`传输已切换为 ${b.dataset.tx}`); refreshStatus(); }
-      catch (e) { toast(e.message, "err"); }
-    };
+  document.querySelectorAll("#tx-switch button").forEach((b) => b.onclick = async () => {
+    try { await api("/api/control/transport", { method: "POST", body: { transport: b.dataset.tx } }); toast(`代理方式已切换：${b.dataset.tx}`); refreshStatus(); }
+    catch (e) { toast(e.message, "err"); }
   });
   $("top-sysproxy").onchange = async (e) => {
     try { await api("/api/control/sysproxy", { method: "POST", body: { enabled: e.target.checked } }); toast(e.target.checked ? "系统代理已开启" : "系统代理已关闭"); refreshStatus(); }
@@ -357,6 +454,67 @@
     } catch {}
   }
 
+  // Structured Rules Table
+  function renderRulesTable() {
+    const rules = (kotCfg?.routing?.rules || []).slice();
+    const kw = ($("rule-search")?.value || "").trim().toLowerCase();
+    $("rt-total-badge").textContent = String(rules.length);
+    const filtered = rules.map((raw, i) => ({ raw, i })).filter(({ raw }) => !kw || raw.toLowerCase().includes(kw));
+    const tb = $("rules-table-body");
+    if (!filtered.length) {
+      tb.innerHTML = `<tr><td colspan="4" class="empty-cell">暂无规则</td></tr>`;
+      return;
+    }
+    tb.innerHTML = filtered.slice(0, 200).map(({ raw, i }) => {
+      const parts = raw.split(",").map((s) => s.trim());
+      const typ = parts[0] || "-";
+      const val = typ.toUpperCase() === "MATCH" ? "*" : (parts[1] || "-");
+      const act = typ.toUpperCase() === "MATCH" ? (parts[1] || "-") : (parts[2] || "-");
+      const actCls = act.toUpperCase() === "DIRECT" ? "ok" : (act.toUpperCase() === "BLOCK" || act.toUpperCase() === "REJECT" ? "err" : "warn");
+      return `<tr>
+        <td><span class="badge-mini mono">${esc(typ)}</span></td>
+        <td class="mono">${esc(val)}</td>
+        <td><span class="pill ${actCls} mono">${esc(act)}</span></td>
+        <td style="text-align:right"><button class="btn btn-ghost btn-sm" data-del-rule="${i}">删除</button></td>
+      </tr>`;
+    }).join("");
+    tb.querySelectorAll("[data-del-rule]").forEach((b) => b.onclick = async () => {
+      kotCfg.routing.rules.splice(Number(b.dataset.delRule), 1);
+      $("rt-rules").value = kotCfg.routing.rules.join("\n");
+      renderRulesTable();
+      try {
+        await api("/api/config", { method: "PUT", body: { config: kotCfg, restart: state?.core?.state === "running" } });
+        toast("规则已删除"); refreshStatus();
+      } catch (err) { toast(err.message, "err"); }
+    });
+  }
+  $("rule-search").oninput = renderRulesTable;
+  $("btn-toggle-rule-raw").onclick = () => {
+    const rawWrap = $("rt-raw-wrap");
+    const showRaw = rawWrap.classList.contains("hidden");
+    rawWrap.classList.toggle("hidden", !showRaw);
+    $("rt-table-wrap").classList.toggle("hidden", showRaw);
+    $("btn-toggle-rule-raw").textContent = showRaw ? "列表视图" : "文本编辑";
+  };
+  $("quick-rule-form").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!kotCfg) await loadConfig();
+    const typ = $("qr-type").value;
+    const val = $("qr-val").value.trim();
+    const act = $("qr-act").value;
+    if (typ !== "MATCH" && !val) return toast("请输入匹配内容", "err");
+    const line = typ === "MATCH" ? `MATCH,${act}` : `${typ},${val},${act}`;
+    kotCfg.routing = kotCfg.routing || {};
+    kotCfg.routing.rules = [line, ...(kotCfg.routing.rules || [])];
+    $("rt-rules").value = kotCfg.routing.rules.join("\n");
+    $("qr-val").value = "";
+    renderRulesTable();
+    try {
+      await api("/api/config", { method: "PUT", body: { config: kotCfg, restart: state?.core?.state === "running" } });
+      toast("规则已添加并热重载"); refreshStatus();
+    } catch (err) { toast(err.message, "err"); }
+  };
+
   async function loadConfig() {
     try {
       const d = await api("/api/config");
@@ -395,6 +553,7 @@
         $("rt-proxy-domains").value = (kotCfg.routing?.proxy_domains || []).join(", ");
         $("rt-block-domains").value = (kotCfg.routing?.block_domains || []).join(", ");
         $("rt-rules").value = (kotCfg.routing?.rules || []).join("\n");
+        renderRulesTable();
 
         const cf = kotCfg.xhttp?.cf_dynamic || {};
         $("cf-enabled").checked = !!cf.enabled;
@@ -407,7 +566,7 @@
         $("cf-auth-header").value = cf.auth_header || "";
         $("cf-host-format").value = cf.host_format || "masked";
         $("cf-preferred-ips").value = (cf.preferred_ips || []).join("\n");
-        cfDomains = (cf.domains || []).map((d) => typeof d === "string" ? { domain: d } : Object.assign({}, d));
+        cfDomains = (cf.domains || []).map((x) => typeof x === "string" ? { domain: x } : Object.assign({}, x));
         renderCFDomains();
       }
       if (state?.settings) {
@@ -426,6 +585,70 @@
     } catch {}
   }
 
+  // Save Routing
+  $("btn-save-routing").onclick = async () => {
+    if (!kotCfg) await loadConfig();
+    const splitCSV = (id) => $(id).value.split(",").map((s) => s.trim()).filter(Boolean);
+    const next = Object.assign({}, kotCfg, {
+      dns: Object.assign({}, kotCfg.dns || {}, { enabled: true, listen: $("dns-listen").value.trim(), fake_ip: $("dns-fakeip").checked }),
+      routing: Object.assign({}, kotCfg.routing || {}, {
+        mode: $("rt-mode").value,
+        balancer: $("rt-balancer").value,
+        sniff: $("rt-sniff").checked,
+        builtin_rules: $("rt-builtin").checked,
+        direct_domains: splitCSV("rt-direct-domains"),
+        proxy_domains: splitCSV("rt-proxy-domains"),
+        block_domains: splitCSV("rt-block-domains"),
+        rules: $("rt-rules").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      }),
+    });
+    try {
+      await api("/api/config", { method: "PUT", body: { config: next, restart: true } });
+      toast("分流配置已保存并热重载"); loadConfig(); refreshStatus();
+    } catch (e) { toast(e.message, "err"); }
+  };
+
+  // Clash Rules Importer
+  const closeClash = () => $("clash-modal").classList.add("hidden");
+  $("btn-open-clash-import").onclick = () => $("clash-modal").classList.remove("hidden");
+  $("clash-close").onclick = closeClash;
+  $("clash-cancel").onclick = closeClash;
+  $("clash-file").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try { $("clash-text").value = await f.text(); toast(`已读取 ${f.name}`); }
+    catch { toast("读取文件失败", "err"); }
+  };
+  $("clash-form").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("/api/rules/import-clash", {
+        method: "POST",
+        body: { text: $("clash-text").value, mode: $("clash-mode").value, default_action: $("clash-default-action").value },
+      });
+      closeClash(); $("clash-text").value = ""; $("clash-file").value = "";
+      toast(`已导入 ${r.added} 条规则${r.skipped ? `（跳过 ${r.skipped} 条）` : ""}`);
+      loadConfig(); refreshStatus();
+    } catch (err) { toast(err.message, "err"); }
+  };
+  $("btn-preset-cn").onclick = () => {
+    $("rt-mode").value = "rule";
+    $("rt-builtin").checked = true;
+    $("rt-direct-domains").value = "cn, localhost";
+    toast("已填充绕过大陆预设（点击「保存并热重载」生效）");
+  };
+  $("btn-clear-rules").onclick = async () => {
+    if (!confirm("确定清空所有自定义规则？")) return;
+    kotCfg.routing.rules = [];
+    $("rt-rules").value = "";
+    renderRulesTable();
+    try {
+      await api("/api/config", { method: "PUT", body: { config: kotCfg, restart: state?.core?.state === "running" } });
+      toast("已清空自定义规则"); refreshStatus();
+    } catch (err) { toast(err.message, "err"); }
+  };
+
+  // Cloudflare Wildcard Manager
   function renderCFDomains() {
     const tb = $("cf-domains-body");
     if (!cfDomains.length) {
@@ -436,20 +659,13 @@
       <td class="mono"><strong>${esc(d.domain)}</strong></td>
       <td class="muted mono">${d.auth_token ? "独立密钥" : "继承全局"}</td>
       <td class="muted mono">${d.preferred_ips?.length ? esc(d.preferred_ips.join(", ")) : "继承全局"}</td>
-      <td style="text-align:right"><button type="button" class="btn btn-danger btn-sm" data-del-cfd="${i}">删除</button></td>
+      <td style="text-align:right"><button type="button" class="btn btn-ghost btn-sm" data-del-cfd="${i}">删除</button></td>
     </tr>`).join("");
-    tb.querySelectorAll("[data-del-cfd]").forEach((b) => b.onclick = () => {
-      cfDomains.splice(Number(b.dataset.delCfd), 1);
-      renderCFDomains();
-    });
+    tb.querySelectorAll("[data-del-cfd]").forEach((b) => b.onclick = () => { cfDomains.splice(Number(b.dataset.delCfd), 1); renderCFDomains(); });
   }
-
   $("btn-gen-cf-token").onclick = async () => {
-    try {
-      const g = await api("/api/tools/generate");
-      $("cf-auth-token").value = g.psk;
-      $("cf-auth-token").type = "text";
-    } catch (e) { toast(e.message, "err"); }
+    try { const g = await api("/api/tools/generate"); $("cf-auth-token").value = g.psk; $("cf-auth-token").type = "text"; }
+    catch (e) { toast(e.message, "err"); }
   };
   $("btn-cf-add-domain").onclick = () => {
     const dom = $("cf-add-domain").value.trim().replace(/^\*\./, "").replace(/\.$/, "");
@@ -457,12 +673,10 @@
     const entry = { domain: dom };
     const tok = $("cf-add-token").value.trim();
     if (tok) entry.auth_token = tok;
-    const prefs = $("cf-add-prefs").value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+    const prefs = $("cf-add-prefs").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
     if (prefs.length) entry.preferred_ips = prefs;
     cfDomains.push(entry);
-    $("cf-add-domain").value = "";
-    $("cf-add-token").value = "";
-    $("cf-add-prefs").value = "";
+    $("cf-add-domain").value = ""; $("cf-add-token").value = ""; $("cf-add-prefs").value = "";
     renderCFDomains();
   };
   $("btn-cf-bulk-toggle").onclick = () => $("cf-bulk-box").classList.toggle("hidden");
@@ -472,71 +686,55 @@
     for (const line of lines) {
       const [rawDom, rawTok] = line.split(",").map((s) => (s || "").trim());
       const dom = rawDom.replace(/^\*\./, "").replace(/\.$/, "");
-      if (!dom) continue;
+      if (!dom || cfDomains.some((x) => x.domain.toLowerCase() === dom.toLowerCase())) continue;
       const item = { domain: dom };
       if (rawTok) item.auth_token = rawTok;
-      if (!cfDomains.some((x) => x.domain.toLowerCase() === dom.toLowerCase())) {
-        cfDomains.push(item);
-        added++;
-      }
+      cfDomains.push(item); added++;
     }
-    $("cf-bulk-text").value = "";
-    $("cf-bulk-box").classList.add("hidden");
-    renderCFDomains();
-    toast(`已添加 ${added} 个泛域名（记得点击保存）`);
+    $("cf-bulk-text").value = ""; $("cf-bulk-box").classList.add("hidden");
+    renderCFDomains(); toast(`已导入 ${added} 个泛域名`);
   };
   $("btn-cf-probe").onclick = async () => {
     const targets = $("cf-preferred-ips").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
     if (!targets.length) return toast("请先填写优选 CF 域名或 IP", "err");
-    $("cf-probe-summary").textContent = "正在并发 TCP+TLS 测速...";
+    $("cf-probe-summary").textContent = "并发 TCP+TLS 测速中...";
     $("cf-probe-results").innerHTML = "";
     try {
       const sniDom = $("cf-domain").value.trim() || cfDomains[0]?.domain || "";
-      const d = await api("/api/tools/cf-probe", {
-        method: "POST",
-        body: { targets, sni: sniDom ? `probe.${sniDom.replace(/^\*\./, "")}` : "" },
-      });
+      const d = await api("/api/tools/cf-probe", { method: "POST", body: { targets, sni: sniDom ? `probe.${sniDom.replace(/^\*\./, "")}` : "" } });
       const res = d.results || [];
-      const okCount = res.filter((r) => r.ok).length;
-      $("cf-probe-summary").textContent = `完成：${okCount}/${res.length} 可达（已按延迟排序）`;
-      $("cf-probe-results").innerHTML = res.map((r) =>
-        `<span class="pill ${r.ok ? "ok" : "err"} mono" title="${esc(r.error || "OK")}">${esc(r.target)} ${r.ok ? r.latency_ms + "ms" : "超时"}</span>`
-      ).join("");
-    } catch (e) {
-      $("cf-probe-summary").textContent = "";
-      toast(e.message, "err");
-    }
+      $("cf-probe-summary").textContent = `完成：${res.filter((r) => r.ok).length}/${res.length} 可达`;
+      $("cf-probe-results").innerHTML = res.map((r) => `<span class="pill ${latencyClass(r.latency_ms, r.ok)} mono" title="${esc(r.error || "OK")}">${esc(r.target)} ${r.ok ? r.latency_ms + "ms" : "超时"}</span>`).join("");
+    } catch (e) { $("cf-probe-summary").textContent = ""; toast(e.message, "err"); }
   };
-
   async function saveCFConfig(restart) {
     if (!kotCfg) await loadConfig();
     const prefs = $("cf-preferred-ips").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
-    const cf = {
-      enabled: $("cf-enabled").checked,
-      auto_select_ip: $("cf-auto-select").checked,
-      domain: $("cf-domain").value.trim(),
-      auth_token: $("cf-auth-token").value.trim(),
-      auth_header: $("cf-auth-header").value.trim(),
-      host_format: $("cf-host-format").value,
-      preferred_ips: prefs,
-      domains: cfDomains,
-    };
     const next = Object.assign({}, kotCfg, {
       xhttp: Object.assign({}, kotCfg.xhttp || {}, {
         path: $("cf-xhttp-path").value.trim(),
-        cf_dynamic: cf,
+        cf_dynamic: {
+          enabled: $("cf-enabled").checked,
+          auto_select_ip: $("cf-auto-select").checked,
+          domain: $("cf-domain").value.trim(),
+          auth_token: $("cf-auth-token").value.trim(),
+          auth_header: $("cf-auth-header").value.trim(),
+          host_format: $("cf-host-format").value,
+          preferred_ips: prefs,
+          domains: cfDomains,
+        },
       }),
     });
     try {
       const r = await api("/api/config", { method: "PUT", body: { config: next, restart } });
-      toast(r.restart_error ? `已保存，但热重载失败: ${r.restart_error}` : (restart ? "CF 配置已保存并热重载" : "CF 配置已保存"), r.restart_error ? "err" : "ok");
+      toast(r.restart_error ? `已保存，热重载失败: ${r.restart_error}` : (restart ? "CF 配置已保存并热重载" : "CF 配置已保存"), r.restart_error ? "err" : "ok");
       loadConfig(); refreshStatus();
     } catch (e) { toast(e.message, "err"); }
   }
   $("btn-save-cf-only").onclick = () => saveCFConfig(false);
   $("btn-save-cf-restart").onclick = () => saveCFConfig(true);
 
-  // Node modal
+  // Node Modal
   async function openNodeModal(idx) {
     if (!kotCfg) await loadConfig();
     $("node-idx").value = String(idx);
@@ -597,20 +795,16 @@
     const cfTok = $("node-cf-token").value.trim();
     const cfPrefs = $("node-cf-prefs").value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
     if (xPath || cfMode !== "inherit" || cfDom || cfTok || cfPrefs.length) {
-      const xhttpObj = Object.assign({}, base.xhttp || {});
-      if (xPath) xhttpObj.path = xPath; else delete xhttpObj.path;
-      const cfObj = Object.assign({}, xhttpObj.cf_dynamic || {});
-      if (cfMode === "on") cfObj.enabled = true;
-      else if (cfMode === "off") cfObj.enabled = false;
-      else delete cfObj.enabled;
-      if (cfDom) cfObj.domain = cfDom; else delete cfObj.domain;
-      if (cfTok) cfObj.auth_token = cfTok; else delete cfObj.auth_token;
-      if (cfPrefs.length) cfObj.preferred_ips = cfPrefs; else delete cfObj.preferred_ips;
-      if (Object.keys(cfObj).length) xhttpObj.cf_dynamic = cfObj; else delete xhttpObj.cf_dynamic;
-      ep.xhttp = xhttpObj;
-    } else {
-      delete ep.xhttp;
-    }
+      const xo = Object.assign({}, base.xhttp || {});
+      if (xPath) xo.path = xPath; else delete xo.path;
+      const co = Object.assign({}, xo.cf_dynamic || {});
+      if (cfMode === "on") co.enabled = true; else if (cfMode === "off") co.enabled = false; else delete co.enabled;
+      if (cfDom) co.domain = cfDom; else delete co.domain;
+      if (cfTok) co.auth_token = cfTok; else delete co.auth_token;
+      if (cfPrefs.length) co.preferred_ips = cfPrefs; else delete co.preferred_ips;
+      if (Object.keys(co).length) xo.cf_dynamic = co; else delete xo.cf_dynamic;
+      ep.xhttp = xo;
+    } else delete ep.xhttp;
     try {
       await api(idx >= 0 ? `/api/endpoints/${idx}` : "/api/endpoints", { method: idx >= 0 ? "PUT" : "POST", body: { endpoint: ep, group: $("node-group").value.trim() } });
       closeNode(); toast("节点已保存"); loadConfig(); refreshStatus();
@@ -631,39 +825,11 @@
     e.preventDefault();
     try {
       const r = await api("/api/uri/import", { method: "POST", body: { uris: $("uri-text").value } });
-      closeURI(); $("uri-text").value = "";
-      toast(`已导入 ${r.added} 个节点`); loadConfig(); refreshStatus();
+      closeURI(); $("uri-text").value = ""; toast(`已导入 ${r.added} 个节点`); loadConfig(); refreshStatus();
     } catch (err) { toast(err.message, "err"); }
   };
 
-  // Save routing
-  $("btn-save-routing").onclick = async () => {
-    if (!kotCfg) await loadConfig();
-    const splitCSV = (id) => $(id).value.split(",").map((s) => s.trim()).filter(Boolean);
-    const next = Object.assign({}, kotCfg, {
-      dns: Object.assign({}, kotCfg.dns || {}, {
-        enabled: true,
-        listen: $("dns-listen").value.trim(),
-        fake_ip: $("dns-fakeip").checked,
-      }),
-      routing: Object.assign({}, kotCfg.routing || {}, {
-        mode: $("rt-mode").value,
-        balancer: $("rt-balancer").value,
-        sniff: $("rt-sniff").checked,
-        builtin_rules: $("rt-builtin").checked,
-        direct_domains: splitCSV("rt-direct-domains"),
-        proxy_domains: splitCSV("rt-proxy-domains"),
-        block_domains: splitCSV("rt-block-domains"),
-        rules: $("rt-rules").value.split("\n").map((s) => s.trim()).filter(Boolean),
-      }),
-    });
-    try {
-      await api("/api/config", { method: "PUT", body: { config: next, restart: true } });
-      toast("分流配置已保存并热重载"); loadConfig(); refreshStatus();
-    } catch (e) { toast(e.message, "err"); }
-  };
-
-  // Save app settings
+  // App & KCP settings
   $("btn-save-app-settings").onclick = async () => {
     if (!kotCfg) await loadConfig();
     const ds = Object.assign({}, state?.settings || {}, {
@@ -687,18 +853,13 @@
     try {
       await api("/api/settings", { method: "PUT", body: ds });
       await api("/api/config", { method: "PUT", body: { config: nextCfg, restart: false } });
-      toast("设置已保存"); loadConfig(); refreshStatus();
+      toast("常规设置已保存"); loadConfig(); refreshStatus();
     } catch (e) { toast(e.message, "err"); }
   };
-
   $("btn-gen-psk").onclick = async () => {
-    try {
-      const g = await api("/api/tools/generate");
-      $("kot-psk").value = g.psk;
-      $("kot-psk").type = "text";
-    } catch (e) { toast(e.message, "err"); }
+    try { const g = await api("/api/tools/generate"); $("kot-psk").value = g.psk; $("kot-psk").type = "text"; }
+    catch (e) { toast(e.message, "err"); }
   };
-
   async function saveKotConfig(restart) {
     if (!kotCfg) await loadConfig();
     const next = Object.assign({}, kotCfg, {
@@ -708,11 +869,7 @@
       interface: $("kot-interface").value.trim(),
       stripe_conns: parseStripe($("kot-stripe").value),
       datagram: Object.assign({}, kotCfg.datagram || {}, { enabled: $("kot-datagram").checked }),
-      tls: Object.assign({}, kotCfg.tls || {}, {
-        enabled: $("kot-tls-enabled").checked,
-        sni: $("kot-sni").value.trim() || "www.microsoft.com",
-        fingerprint: $("kot-fp").value,
-      }),
+      tls: Object.assign({}, kotCfg.tls || {}, { enabled: $("kot-tls-enabled").checked, sni: $("kot-sni").value.trim() || "www.microsoft.com", fingerprint: $("kot-fp").value }),
       kcp: Object.assign({}, kotCfg.kcp || {}, {
         mtu: intOrZero($("kot-mtu").value) || 1350,
         bandwidth_mbps: intOrZero($("kot-bw").value),
@@ -725,18 +882,22 @@
     });
     try {
       const r = await api("/api/config", { method: "PUT", body: { config: next, restart } });
-      toast(r.restart_error ? `已保存，但重启失败: ${r.restart_error}` : (restart ? "已保存并重启" : "已保存"), r.restart_error ? "err" : "ok");
+      toast(r.restart_error ? `已保存，重启失败: ${r.restart_error}` : (restart ? "已保存并重启" : "已保存"), r.restart_error ? "err" : "ok");
       loadConfig(); refreshStatus();
     } catch (e) { toast(e.message, "err"); }
   }
   $("btn-save-kot-only").onclick = () => saveKotConfig(false);
   $("btn-save-kot-restart").onclick = () => saveKotConfig(true);
 
+  $("btn-copy-raw").onclick = async () => {
+    try { await navigator.clipboard.writeText($("raw-yaml-editor").value); toast("已复制 YAML"); }
+    catch { toast("复制失败", "err"); }
+  };
   $("btn-reload-raw").onclick = () => loadConfig().then(() => toast("已重新加载"));
   async function saveRaw(restart) {
     try {
       const r = await api("/api/config", { method: "PUT", body: { raw: $("raw-yaml-editor").value, restart } });
-      toast(r.restart_error ? `YAML 已保存，但重启失败: ${r.restart_error}` : (restart ? "YAML 已保存并重启" : "YAML 已保存"), r.restart_error ? "err" : "ok");
+      toast(r.restart_error ? `YAML 已保存，重启失败: ${r.restart_error}` : (restart ? "YAML 已保存并重启" : "YAML 已保存"), r.restart_error ? "err" : "ok");
       loadConfig(); refreshStatus();
     } catch (e) { toast(e.message, "err"); }
   }
@@ -749,7 +910,7 @@
     const items = logEntries.filter((e) => (src === "all" || e.source === src) && (lvl === "all" || e.level === lvl) && (!kw || e.message.toLowerCase().includes(kw)));
     const el = $("log-viewer");
     el.innerHTML = items.slice(-400).map((e) => `<div class="log-line ${esc(e.level)}"><span class="log-time">${esc(e.time ? new Date(e.time).toLocaleTimeString() : "")}</span><span class="log-src">${esc(e.source)}</span>${esc(e.message)}</div>`).join("") || `<div class="muted">暂无日志</div>`;
-    el.scrollTop = el.scrollHeight;
+    if (!logPaused) el.scrollTop = el.scrollHeight;
   }
   async function initLogs() {
     try { logEntries = (await api("/api/logs?limit=250")).entries || []; renderLogs(); } catch {}
@@ -767,6 +928,16 @@
   $("log-src").onchange = renderLogs;
   $("log-lvl").onchange = renderLogs;
   $("log-kw").oninput = renderLogs;
+  $("btn-log-pause").onclick = () => {
+    logPaused = !logPaused;
+    $("btn-log-pause").textContent = logPaused ? "恢复滚动" : "暂停滚动";
+  };
+  $("btn-log-copy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(logEntries.map((e) => `[${e.source}] ${e.message}`).join("\n"));
+      toast("日志已复制");
+    } catch { toast("复制失败", "err"); }
+  };
   $("btn-clear-logs").onclick = async () => { await api("/api/logs/clear", { method: "POST" }); logEntries = []; renderLogs(); };
 
   // Boot

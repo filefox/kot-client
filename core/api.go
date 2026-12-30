@@ -140,6 +140,7 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/tools/ping", s.handlePing)
 	mux.HandleFunc("/api/tools/ping-all", s.handlePingAll)
 	mux.HandleFunc("/api/tools/cf-probe", s.handleCFProbe)
+	mux.HandleFunc("/api/rules/import-clash", s.handleImportClashRules)
 	return mux
 }
 
@@ -850,6 +851,205 @@ func (s *ControlServer) handlePingAll(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func mapClashAction(raw string, endpointNames map[string]string, fallback string) string {
+	s := strings.TrimSpace(raw)
+	up := strings.ToUpper(s)
+	switch {
+	case up == "DIRECT" || strings.Contains(s, "直连") || strings.Contains(up, "LOCAL"):
+		return "DIRECT"
+	case up == "REJECT" || up == "REJECT-DROP" || up == "BLOCK" || strings.Contains(s, "广告") || strings.Contains(s, "拦截"):
+		return "BLOCK"
+	case up == "PROXY":
+		return "PROXY"
+	case strings.HasPrefix(up, "PROXY:"):
+		return "PROXY:" + strings.TrimSpace(s[6:])
+	}
+	if realName, ok := endpointNames[strings.ToLower(s)]; ok {
+		return "PROXY:" + realName
+	}
+	if fallback == "DIRECT" || fallback == "BLOCK" || fallback == "PROXY" {
+		return fallback
+	}
+	return "PROXY"
+}
+
+func parseClashRuleLines(text string) []string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	// Try full Clash YAML profile (`rules: [...]`) or rule-provider (`payload: [...]`).
+	var doc struct {
+		Rules   []string `yaml:"rules"`
+		Payload []string `yaml:"payload"`
+	}
+	if strings.Contains(trimmed, "rules:") || strings.Contains(trimmed, "payload:") {
+		if err := yaml.Unmarshal([]byte(trimmed), &doc); err == nil {
+			if len(doc.Rules) > 0 {
+				return doc.Rules
+			}
+			if len(doc.Payload) > 0 {
+				return doc.Payload
+			}
+		}
+	}
+	// Fallback: parse raw lines / YAML bullet list items.
+	var out []string
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || strings.HasPrefix(l, "#") || l == "rules:" || l == "payload:" {
+			continue
+		}
+		if strings.HasPrefix(l, "- ") {
+			l = strings.TrimSpace(strings.TrimPrefix(l, "- "))
+		}
+		l = strings.Trim(l, `"'`)
+		if l != "" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Text          string `json:"text"`
+		Mode          string `json:"mode"` // append | replace
+		DefaultAction string `json:"default_action"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	lines := parseClashRuleLines(body.Text)
+	if len(lines) == 0 {
+		writeErr(w, http.StatusBadRequest, "未解析到任何 Clash 规则行")
+		return
+	}
+	kc, _ := s.KotConfig()
+	epNames := make(map[string]string, len(kc.Endpoints))
+	for _, ep := range kc.Endpoints {
+		epNames[strings.ToLower(ep.Name)] = ep.Name
+	}
+	fallback := strings.ToUpper(strings.TrimSpace(body.DefaultAction))
+	if fallback != "DIRECT" && fallback != "BLOCK" {
+		fallback = "PROXY"
+	}
+
+	var converted []string
+	var directDomainAdded int
+	skipped := 0
+	for _, raw := range lines {
+		l := strings.TrimSpace(raw)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		// Rule-provider shorthand: plain domain suffix like "+.example.com" or "example.com"
+		if !strings.Contains(l, ",") {
+			d := strings.TrimPrefix(strings.TrimPrefix(l, "+."), ".")
+			if strings.Contains(d, ".") && !strings.ContainsAny(d, " /\\") {
+				converted = append(converted, fmt.Sprintf("DOMAIN-SUFFIX,%s,%s", strings.ToLower(d), fallback))
+			} else {
+				skipped++
+			}
+			continue
+		}
+		parts := strings.Split(l, ",")
+		typ := strings.ToUpper(strings.TrimSpace(parts[0]))
+		if typ == "MATCH" && len(parts) >= 2 {
+			act := mapClashAction(parts[1], epNames, fallback)
+			converted = append(converted, fmt.Sprintf("MATCH,%s", act))
+			continue
+		}
+		if len(parts) < 3 {
+			skipped++
+			continue
+		}
+		val := strings.TrimSpace(parts[1])
+		act := mapClashAction(parts[2], epNames, fallback)
+		switch typ {
+		case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD":
+			converted = append(converted, fmt.Sprintf("%s,%s,%s", typ, strings.ToLower(val), act))
+		case "IP-CIDR", "IP-CIDR6":
+			if _, _, err := net.ParseCIDR(val); err != nil {
+				skipped++
+				continue
+			}
+			converted = append(converted, fmt.Sprintf("%s,%s,%s", typ, val, act))
+		case "DST-PORT":
+			if pn, err := strconv.Atoi(val); err != nil || pn < 1 || pn > 65535 {
+				skipped++
+				continue
+			}
+			converted = append(converted, fmt.Sprintf("DST-PORT,%s,%s", val, act))
+		case "GEOSITE":
+			if strings.EqualFold(val, "cn") && act == "DIRECT" {
+				if !sliceContainsFold(kc.Routing.DirectDomains, "cn") {
+					kc.Routing.DirectDomains = append(kc.Routing.DirectDomains, "cn")
+					directDomainAdded++
+				}
+			} else {
+				skipped++
+			}
+		default:
+			// Unsupported Clash types (e.g. PROCESS-NAME, RULE-SET, GEOIP) are safely skipped.
+			skipped++
+		}
+	}
+
+	if len(converted) == 0 && directDomainAdded == 0 {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("未找到 kot 支持的规则（已跳过 %d 条不兼容规则，支持 DOMAIN/DOMAIN-SUFFIX/DOMAIN-KEYWORD/IP-CIDR/IP-CIDR6/DST-PORT/MATCH）", skipped))
+		return
+	}
+
+	var next []string
+	if strings.EqualFold(body.Mode, "replace") {
+		next = []string{}
+	} else {
+		next = append([]string(nil), kc.Routing.Rules...)
+	}
+	seen := make(map[string]bool, len(next)+len(converted))
+	for _, existing := range next {
+		seen[strings.ToLower(strings.TrimSpace(existing))] = true
+	}
+	added := 0
+	for _, rule := range converted {
+		key := strings.ToLower(rule)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		next = append(next, rule)
+		added++
+	}
+	kc.Routing.Rules = next
+	if _, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"added":               added,
+		"skipped":             skipped,
+		"direct_domain_added": directDomainAdded,
+		"total_rules":         len(kc.Routing.Rules),
+		"rules":               kc.Routing.Rules,
+	})
+}
+
+func sliceContainsFold(list []string, target string) bool {
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), target) {
+			return true
+		}
+	}
+	return false
 }
 
 type CFProbeResult struct {

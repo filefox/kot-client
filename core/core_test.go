@@ -198,3 +198,44 @@ func TestPerEndpointTransportSwitch(t *testing.T) {
 		t.Fatalf("expected endpoint transport=xhttp, got %q", kc.Endpoints[0].Transport)
 	}
 }
+
+func TestImportClashRulesYAMLAndText(t *testing.T) {
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer failed: %v", err)
+	}
+	h := srv.routes()
+
+	clashYAML := `
+rules:
+  - DOMAIN-SUFFIX,openai.com,🚀 节点选择
+  - DOMAIN-SUFFIX,bilibili.com,🎯 全球直连
+  - DOMAIN-KEYWORD,ads,REJECT
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - PROCESS-NAME,chrome.exe,DIRECT
+  - MATCH,PROXY
+`
+	body, _ := json.Marshal(map[string]string{
+		"text":           clashYAML,
+		"mode":           "replace",
+		"default_action": "PROXY",
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/rules/import-clash", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import clash failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	var res map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if int(res["added"].(float64)) != 5 {
+		t.Fatalf("expected 5 added rules, got %v", res)
+	}
+	if int(res["skipped"].(float64)) != 1 {
+		t.Fatalf("expected 1 skipped rule (PROCESS-NAME), got %v", res)
+	}
+}
