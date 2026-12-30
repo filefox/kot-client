@@ -1,0 +1,841 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/proxy"
+	"gopkg.in/yaml.v3"
+)
+
+type PingResult struct {
+	Name       string `json:"name"`
+	OK         bool   `json:"ok"`
+	LatencyMs  int64  `json:"latency_ms"`
+	Method     string `json:"method"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Error      string `json:"error,omitempty"`
+	CheckedAt  string `json:"checked_at"`
+}
+
+type ControlServer struct {
+	dataDir   string
+	listen    string
+	token     string
+	version   string
+	logs      *LogBuffer
+	sup       *Supervisor
+	tunBridge *TunBridge
+
+	mu        sync.RWMutex
+	settings  AppSettings
+	kotCfg    KotConfig
+	kotExists bool
+	latencies map[string]PingResult
+
+	srv  *http.Server
+	addr net.Addr
+}
+
+func NewControlServer(dataDir, listen, token, version string, logs *LogBuffer, sup *Supervisor, tunBridge *TunBridge) (*ControlServer, error) {
+	_ = os.MkdirAll(dataDir, 0o755)
+	ds, err := LoadAppSettings(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	kc, _, exists, err := LoadKotConfig(ds.KotConfigPath)
+	if err != nil {
+		logs.Add("kotctl", "WARNING: parse client.yaml failed, using defaults: "+err.Error())
+		kc = DefaultKotConfig()
+		exists = false
+	}
+	return &ControlServer{
+		dataDir:   dataDir,
+		listen:    listen,
+		token:     strings.TrimSpace(token),
+		version:   version,
+		logs:      logs,
+		sup:       sup,
+		tunBridge: tunBridge,
+		settings:  ds,
+		kotCfg:    kc,
+		kotExists: exists,
+		latencies: make(map[string]PingResult),
+	}, nil
+}
+
+func (s *ControlServer) Settings() AppSettings {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.settings
+}
+
+func (s *ControlServer) KotConfig() (KotConfig, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.kotCfg, s.kotExists
+}
+
+func (s *ControlServer) Start(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.listen)
+	if err != nil {
+		return err
+	}
+	s.addr = ln.Addr()
+	s.srv = &http.Server{Handler: s.corsAndAuth(s.routes())}
+	go func() {
+		<-ctx.Done()
+		_ = s.srv.Close()
+	}()
+	go func() { _ = s.srv.Serve(ln) }()
+	return nil
+}
+
+func (s *ControlServer) Addr() net.Addr { return s.addr }
+
+func (s *ControlServer) Close() error {
+	if s.srv == nil {
+		return nil
+	}
+	return s.srv.Close()
+}
+
+func (s *ControlServer) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/logs", s.handleLogs)
+	mux.HandleFunc("/api/logs/stream", s.handleLogsStream)
+	mux.HandleFunc("/api/logs/clear", s.handleLogsClear)
+
+	mux.HandleFunc("/api/control/start", s.handleStart)
+	mux.HandleFunc("/api/control/stop", s.handleStop)
+	mux.HandleFunc("/api/control/restart", s.handleRestart)
+	mux.HandleFunc("/api/control/reload", s.handleReload)
+	mux.HandleFunc("/api/control/mode", s.handleMode)
+	mux.HandleFunc("/api/control/sysproxy", s.handleSysProxy)
+	mux.HandleFunc("/api/control/transport", s.handleTransport)
+
+	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("/api/config", s.handleConfig)
+	mux.HandleFunc("/api/endpoints", s.handleEndpoints)
+	mux.HandleFunc("/api/endpoints/", s.handleEndpointItem)
+	mux.HandleFunc("/api/uri/import", s.handleURIImport)
+	mux.HandleFunc("/api/uri/export/", s.handleURIExport)
+
+	mux.HandleFunc("/api/tools/generate", s.handleGenerate)
+	mux.HandleFunc("/api/tools/interfaces", s.handleInterfaces)
+	mux.HandleFunc("/api/tools/ping", s.handlePing)
+	mux.HandleFunc("/api/tools/ping-all", s.handlePingAll)
+	return mux
+}
+
+func (s *ControlServer) corsAndAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			// Allow Tauri v2 WebView origins and local dev origins.
+			if strings.HasPrefix(origin, "tauri://") ||
+				strings.HasPrefix(origin, "http://tauri.localhost") ||
+				strings.HasPrefix(origin, "https://tauri.localhost") ||
+				strings.HasPrefix(origin, "http://127.0.0.1") ||
+				strings.HasPrefix(origin, "http://localhost") {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Kot-Token")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if s.token != "" && r.URL.Path != "/api/health" {
+			got := r.Header.Get("X-Kot-Token")
+			if got == "" {
+				got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			}
+			if got == "" {
+				got = r.URL.Query().Get("token")
+			}
+			if got != s.token {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(dst)
+}
+
+func (s *ControlServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": s.version})
+}
+
+func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	ds := s.Settings()
+	kc, exists := s.KotConfig()
+	coreSt := s.sup.Status(ds.KotBinaryPath)
+	var tel *KotStatusSnapshot
+	if coreSt.State == StateRunning {
+		tel = s.sup.FetchTelemetry(kc.ClashProvider.Listen)
+	}
+	s.mu.RLock()
+	lats := make(map[string]PingResult, len(s.latencies))
+	for k, v := range s.latencies {
+		lats[k] = v
+	}
+	s.mu.RUnlock()
+
+	tunActive := s.tunBridge != nil && s.tunBridge.Active()
+	if tel != nil && tel.Routing != nil && tel.Routing.TUNActive {
+		tunActive = true
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":       s.version,
+		"data_dir":      s.dataDir,
+		"config_exists": exists,
+		"env":           DetectEnv(),
+		"core":          coreSt,
+		"telemetry":     tel,
+		"tun_active":    tunActive,
+		"settings":      ds,
+		"config_summary": map[string]any{
+			"mode":          kc.Routing.Mode,
+			"balancer":      kc.Routing.Balancer,
+			"transport":     kc.Transport,
+			"mixed_listen":  kc.Mixed.Listen,
+			"dns_listen":    kc.DNS.Listen,
+			"fake_ip":       kc.DNS.FakeIP != nil && *kc.DNS.FakeIP,
+			"sysproxy":      kc.SysProxy.Enabled,
+			"tun_enabled":   kc.TUN.Enabled,
+			"provider":      kc.ClashProvider.Listen,
+			"rule_count":    len(kc.Routing.Rules) + len(kc.Routing.RuleSets),
+			"direct_domain": len(kc.Routing.DirectDomains),
+			"proxy_domain":  len(kc.Routing.ProxyDomains),
+		},
+		"endpoints": kc.Endpoints,
+		"latencies": lats,
+	})
+}
+
+func (s *ControlServer) handleLogs(w http.ResponseWriter, r *http.Request) {
+	limit := 300
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if n, err := strconv.Atoi(l); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": s.logs.Recent(limit)})
+}
+
+func (s *ControlServer) handleLogsClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s.logs.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleLogsStream(w http.ResponseWriter, r *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	ch, unsub := s.logs.Subscribe()
+	defer unsub()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case entry, open := <-ch:
+			if !open {
+				return
+			}
+			b, err := json.Marshal(entry)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			fl.Flush()
+		}
+	}
+}
+
+func (s *ControlServer) saveAndMaybeReload(kc KotConfig, reload bool) ([]byte, error) {
+	ds := s.Settings()
+	raw, err := SaveKotConfig(ds.KotConfigPath, kc)
+	if err != nil {
+		return nil, err
+	}
+	kc.Normalize()
+	s.mu.Lock()
+	s.kotCfg = kc
+	s.kotExists = true
+	s.mu.Unlock()
+	if s.tunBridge != nil {
+		s.tunBridge.UpdateMixedListen(kc.Mixed.Listen)
+	}
+	if reload {
+		if err := s.sup.HotReload(ds); err != nil {
+			return raw, err
+		}
+	}
+	return raw, nil
+}
+
+func (s *ControlServer) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	ds := s.Settings()
+	kc, exists := s.KotConfig()
+	if !exists || len(kc.Endpoints) == 0 {
+		writeErr(w, http.StatusBadRequest, "请先添加至少一个节点再启动")
+		return
+	}
+	if s.tunBridge != nil {
+		s.tunBridge.UpdateMixedListen(kc.Mixed.Listen)
+	}
+	if err := s.sup.Start(ds); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.tunBridge != nil {
+		s.tunBridge.Detach()
+	}
+	_ = s.sup.Stop()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := s.sup.Restart(s.Settings()); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if err := s.sup.HotReload(s.Settings()); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleMode(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	m := strings.ToLower(strings.TrimSpace(body.Mode))
+	if m != "rule" && m != "global" && m != "direct" {
+		writeErr(w, http.StatusBadRequest, "mode 必须为 rule / global / direct")
+		return
+	}
+	kc, _ := s.KotConfig()
+	kc.Routing.Mode = m
+	_, err := s.saveAndMaybeReload(kc, true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": m})
+}
+
+func (s *ControlServer) handleSysProxy(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	kc, _ := s.KotConfig()
+	kc.SysProxy.Enabled = body.Enabled
+	_, err := s.saveAndMaybeReload(kc, true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": body.Enabled})
+}
+
+func (s *ControlServer) handleTransport(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Transport string `json:"transport"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	t := strings.ToLower(strings.TrimSpace(body.Transport))
+	if err := validateTransportName(t, false); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	kc, _ := s.KotConfig()
+	kc.Transport = t
+	_, err := s.saveAndMaybeReload(kc, true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "transport": t})
+}
+
+func (s *ControlServer) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.Settings())
+	case http.MethodPut:
+		var ds AppSettings
+		if err := decodeJSON(r, &ds); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ds.Normalize(s.dataDir)
+		if err := SaveAppSettings(s.dataDir, ds); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.mu.Lock()
+		s.settings = ds
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": ds})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *ControlServer) handleConfig(w http.ResponseWriter, r *http.Request) {
+	ds := s.Settings()
+	switch r.Method {
+	case http.MethodGet:
+		kc, raw, exists, err := LoadKotConfig(ds.KotConfigPath)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"path":        ds.KotConfigPath,
+			"exists":      exists,
+			"config":      kc,
+			"raw":         raw,
+			"parse_error": errMsg(err),
+		})
+	case http.MethodPut:
+		var body struct {
+			Config  *KotConfig `json:"config"`
+			Raw     string     `json:"raw"`
+			Restart bool       `json:"restart"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var kc KotConfig
+		if body.Raw != "" {
+			if err := yaml.Unmarshal([]byte(body.Raw), &kc); err != nil {
+				writeErr(w, http.StatusBadRequest, "YAML 解析失败: "+err.Error())
+				return
+			}
+		} else if body.Config != nil {
+			kc = *body.Config
+		} else {
+			writeErr(w, http.StatusBadRequest, "缺少 config 或 raw")
+			return
+		}
+		kc.Normalize()
+		if err := kc.Validate(false); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		raw, err := s.saveAndMaybeReload(kc, body.Restart)
+		restartErr := ""
+		if err != nil {
+			restartErr = err.Error()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"raw":           string(raw),
+			"config":        kc,
+			"restart_error": restartErr,
+		})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *ControlServer) handleEndpoints(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Endpoint EndpointConfig `json:"endpoint"`
+		Group    string         `json:"group"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	kc, _ := s.KotConfig()
+	kc.Endpoints = append(kc.Endpoints, body.Endpoint)
+	if _, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(body.Group) != "" {
+		ds := s.Settings()
+		ds.NodeGroups[body.Endpoint.Name] = strings.TrimSpace(body.Group)
+		_ = SaveAppSettings(s.dataDir, ds)
+		s.mu.Lock()
+		s.settings = ds
+		s.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoints": kc.Endpoints})
+}
+
+func (s *ControlServer) handleEndpointItem(w http.ResponseWriter, r *http.Request) {
+	idxStr := strings.TrimPrefix(r.URL.Path, "/api/endpoints/")
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 {
+		writeErr(w, http.StatusBadRequest, "invalid endpoint index")
+		return
+	}
+	kc, _ := s.KotConfig()
+	if idx >= len(kc.Endpoints) {
+		writeErr(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	running := s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning
+	switch r.Method {
+	case http.MethodPut:
+		var body struct {
+			Endpoint EndpointConfig `json:"endpoint"`
+			Group    string         `json:"group"`
+		}
+		if err := decodeJSON(r, &body); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		oldName := kc.Endpoints[idx].Name
+		kc.Endpoints[idx] = body.Endpoint
+		if _, err := s.saveAndMaybeReload(kc, running); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ds := s.Settings()
+		if oldName != body.Endpoint.Name {
+			delete(ds.NodeGroups, oldName)
+		}
+		if strings.TrimSpace(body.Group) != "" {
+			ds.NodeGroups[body.Endpoint.Name] = strings.TrimSpace(body.Group)
+		} else {
+			delete(ds.NodeGroups, body.Endpoint.Name)
+		}
+		_ = SaveAppSettings(s.dataDir, ds)
+		s.mu.Lock()
+		s.settings = ds
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoints": kc.Endpoints})
+	case http.MethodDelete:
+		removed := kc.Endpoints[idx].Name
+		kc.Endpoints = append(kc.Endpoints[:idx], kc.Endpoints[idx+1:]...)
+		if _, err := s.saveAndMaybeReload(kc, running && len(kc.Endpoints) > 0); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ds := s.Settings()
+		delete(ds.NodeGroups, removed)
+		_ = SaveAppSettings(s.dataDir, ds)
+		s.mu.Lock()
+		s.settings = ds
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoints": kc.Endpoints})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (s *ControlServer) handleURIImport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		URIs string `json:"uris"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	kc, _ := s.KotConfig()
+	existing := make(map[string]bool, len(kc.Endpoints))
+	for _, ep := range kc.Endpoints {
+		existing[ep.Name] = true
+	}
+	added := 0
+	var errs []string
+	for _, line := range strings.Split(body.URIs, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		ep, err := ParseKotURI(line)
+		if err != nil {
+			errs = append(errs, err.Error())
+			continue
+		}
+		base := ep.Name
+		for n := 2; existing[ep.Name]; n++ {
+			ep.Name = fmt.Sprintf("%s-%d", base, n)
+		}
+		existing[ep.Name] = true
+		// If global PSK is empty and imported node has one, keep it on the node.
+		kc.Endpoints = append(kc.Endpoints, ep)
+		added++
+	}
+	if added == 0 {
+		msg := "未解析到有效 kot:// 链接"
+		if len(errs) > 0 {
+			msg += ": " + errs[0]
+		}
+		writeErr(w, http.StatusBadRequest, msg)
+		return
+	}
+	if _, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "added": added, "errors": errs})
+}
+
+func (s *ControlServer) handleURIExport(w http.ResponseWriter, r *http.Request) {
+	idxStr := strings.TrimPrefix(r.URL.Path, "/api/uri/export/")
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 {
+		writeErr(w, http.StatusBadRequest, "invalid index")
+		return
+	}
+	kc, _ := s.KotConfig()
+	if idx >= len(kc.Endpoints) {
+		writeErr(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	raw, err := FormatKotURI(kc.Endpoints[idx], kc)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uri": raw})
+}
+
+func (s *ControlServer) handleGenerate(w http.ResponseWriter, _ *http.Request) {
+	uuid, _ := GenerateUUID()
+	psk, _ := GenerateHex(24)
+	writeJSON(w, http.StatusOK, map[string]string{"uuid": uuid, "psk": psk})
+}
+
+func (s *ControlServer) handleInterfaces(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"interfaces": ListNetworkInterfaces()})
+}
+
+func (s *ControlServer) pingEndpoint(ctx context.Context, ep EndpointConfig, kc KotConfig) PingResult {
+	res := PingResult{Name: ep.Name, CheckedAt: time.Now().Format(time.RFC3339)}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// Prefer live telemetry SRTT when kot v3.0.0 is running!
+	if s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning {
+		if tel := s.sup.FetchTelemetry(kc.ClashProvider.Listen); tel != nil {
+			for _, est := range tel.Endpoints {
+				if est.Name == ep.Name && est.HealthySlots > 0 && est.SRTTMs > 0 {
+					res.OK = true
+					res.LatencyMs = int64(est.SRTTMs)
+					res.Method = "srtt:" + est.Transport
+					s.setLatency(res)
+					return res
+				}
+			}
+		}
+	}
+
+	// Next try local HTTP/SOCKS5 inbound if present on this endpoint.
+	if ep.HTTP != nil && ep.HTTP.Listen != "" {
+		u := &url.URL{Scheme: "http", Host: ep.HTTP.Listen}
+		if ep.HTTP.Username != "" {
+			u.User = url.UserPassword(ep.HTTP.Username, ep.HTTP.Password)
+		}
+		tr := &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		cli := &http.Client{Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+		req, _ := http.NewRequestWithContext(pctx, http.MethodGet, s.Settings().DelayTestURL, nil)
+		start := time.Now()
+		resp, err := cli.Do(req)
+		res.LatencyMs = max(1, time.Since(start).Milliseconds())
+		res.Method = "http-proxy"
+		if err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+			_ = resp.Body.Close()
+			res.StatusCode = resp.StatusCode
+			res.OK = resp.StatusCode < 500
+			if !res.OK {
+				res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			s.setLatency(res)
+			return res
+		}
+	}
+	if ep.SOCKS5 != nil && ep.SOCKS5.Listen != "" {
+		var auth *proxy.Auth
+		if ep.SOCKS5.Username != "" {
+			auth = &proxy.Auth{User: ep.SOCKS5.Username, Password: ep.SOCKS5.Password}
+		}
+		d, derr := proxy.SOCKS5("tcp", ep.SOCKS5.Listen, auth, proxy.Direct)
+		if derr == nil {
+			tr := &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+					return d.Dial(network, addr)
+				},
+			}
+			defer tr.CloseIdleConnections()
+			cli := &http.Client{Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+			req, _ := http.NewRequestWithContext(pctx, http.MethodGet, s.Settings().DelayTestURL, nil)
+			start := time.Now()
+			resp, err := cli.Do(req)
+			res.LatencyMs = max(1, time.Since(start).Milliseconds())
+			res.Method = "socks5-proxy"
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+				_ = resp.Body.Close()
+				res.StatusCode = resp.StatusCode
+				res.OK = resp.StatusCode < 500
+				s.setLatency(res)
+				return res
+			}
+		}
+	}
+
+	// Fallback: direct TCP connect probe to server address.
+	host, port, ip, err := ParseServerHost(ep.ServerAddr)
+	if err != nil {
+		res.Error = err.Error()
+		s.setLatency(res)
+		return res
+	}
+	tgt := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	if ip.IsValid() {
+		tgt = net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+	}
+	var dialer net.Dialer
+	start := time.Now()
+	conn, err := dialer.DialContext(pctx, "tcp", tgt)
+	res.LatencyMs = max(1, time.Since(start).Milliseconds())
+	res.Method = "tcp"
+	if err != nil {
+		res.Error = err.Error()
+		s.setLatency(res)
+		return res
+	}
+	_ = conn.Close()
+	res.OK = true
+	s.setLatency(res)
+	return res
+}
+
+func (s *ControlServer) setLatency(r PingResult) {
+	s.mu.Lock()
+	s.latencies[r.Name] = r
+	s.mu.Unlock()
+}
+
+func (s *ControlServer) handlePing(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Index int `json:"index"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	kc, _ := s.KotConfig()
+	if body.Index < 0 || body.Index >= len(kc.Endpoints) {
+		writeErr(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.pingEndpoint(r.Context(), kc.Endpoints[body.Index], kc))
+}
+
+func (s *ControlServer) handlePingAll(w http.ResponseWriter, r *http.Request) {
+	kc, _ := s.KotConfig()
+	results := make([]PingResult, len(kc.Endpoints))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for i, ep := range kc.Endpoints {
+		wg.Add(1)
+		go func(idx int, e EndpointConfig) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[idx] = s.pingEndpoint(r.Context(), e, kc)
+		}(i, ep)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func errMsg(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}

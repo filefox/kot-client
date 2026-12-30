@@ -1,0 +1,185 @@
+package io.github.filefox.kot
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import java.net.InetAddress
+
+/**
+ * Zero-root Android VpnService that captures device IP traffic into a TUN interface,
+ * excludes this app's own package to prevent routing loops (both zero-root UDP/XHTTP
+ * and Root Fake-TCP), and passes the TUN fd over Unix socket SCM_RIGHTS to `kotctl`.
+ */
+class KotVpnService : VpnService() {
+    companion object {
+        const val TAG = "KotVpnService"
+        const val ACTION_START = "io.github.filefox.kot.VPN_START"
+        const val ACTION_STOP = "io.github.filefox.kot.VPN_STOP"
+        const val EXTRA_MTU = "mtu"
+        const val EXTRA_BYPASS_LAN = "bypass_lan"
+        private const val CHANNEL_ID = "kot_vpn_channel"
+        private const val NOTIF_ID = 1001
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+    }
+
+    private var tunPfd: ParcelFileDescriptor? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannel()
+        if (intent?.action == ACTION_STOP) {
+            stopVpn()
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val mtu = intent?.getIntExtra(EXTRA_MTU, 1500) ?: 1500
+        val bypassLan = intent?.getBooleanExtra(EXTRA_BYPASS_LAN, true) ?: true
+        startForegroundCompat(buildNotification("kot VPN 运行中"))
+        Thread {
+            startVpn(mtu.coerceIn(1280, 9000), bypassLan)
+        }.start()
+        return START_STICKY
+    }
+
+    private fun startVpn(mtu: Int, bypassLan: Boolean) {
+        KotDaemonController.ensureStarted(this)
+        try {
+            val builder = Builder()
+                .setSession("kot")
+                .setMtu(mtu)
+                .addAddress("198.18.0.1", 30)
+                .addDnsServer("198.18.0.2")
+                .addDisallowedApplication(packageName)
+
+            if (bypassLan) {
+                // Route non-private IPv4 space into the TUN (simple safe default).
+                addBypassLanRoutes(builder)
+            } else {
+                builder.addRoute("0.0.0.0", 0)
+            }
+
+            val pfd = builder.establish() ?: run {
+                Log.e(TAG, "VpnService.Builder.establish() returned null")
+                stopSelf()
+                return
+            }
+            tunPfd?.close()
+            tunPfd = pfd
+
+            val sockPath = KotDaemonController.tunSocketFile(this).absolutePath
+            var ok = false
+            repeat(15) {
+                if (!ok && sendTunFd(sockPath, pfd)) {
+                    ok = true
+                } else if (!ok) {
+                    Thread.sleep(200)
+                }
+            }
+            isRunning = ok
+            if (!ok) {
+                Log.e(TAG, "Failed to hand off TUN fd to kotctl at $sockPath")
+                stopVpn()
+                stopSelf()
+            } else {
+                Log.i(TAG, "VPN TUN bridge active (mtu=$mtu, bypassLan=$bypassLan)")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to establish VPN", e)
+            stopVpn()
+            stopSelf()
+        }
+    }
+
+    private fun addBypassLanRoutes(builder: Builder) {
+        // RFC1918/loopback excluded via explicit CIDR complement prefixes.
+        val routes = listOf(
+            "0.0.0.0" to 5, "8.0.0.0" to 7, "11.0.0.0" to 8, "12.0.0.0" to 6,
+            "16.0.0.0" to 4, "32.0.0.0" to 3, "64.0.0.0" to 2, "128.0.0.0" to 3,
+            "160.0.0.0" to 5, "168.0.0.0" to 6, "172.0.0.0" to 12, "172.32.0.0" to 11,
+            "172.64.0.0" to 10, "172.128.0.0" to 9, "173.0.0.0" to 8, "174.0.0.0" to 7,
+            "176.0.0.0" to 4, "192.0.0.0" to 9, "192.128.0.0" to 11, "192.160.0.0" to 13,
+            "192.169.0.0" to 16, "192.170.0.0" to 15, "192.172.0.0" to 14,
+            "192.176.0.0" to 12, "192.192.0.0" to 10, "193.0.0.0" to 8, "194.0.0.0" to 7,
+            "196.0.0.0" to 6, "200.0.0.0" to 5, "208.0.0.0" to 4, "224.0.0.0" to 3,
+        )
+        for ((addr, prefix) in routes) {
+            runCatching { builder.addRoute(InetAddress.getByName(addr), prefix) }
+        }
+    }
+
+    private fun sendTunFd(sockPath: String, pfd: ParcelFileDescriptor): Boolean {
+        return try {
+            LocalSocket().use { sock ->
+                sock.connect(LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM))
+                sock.setFileDescriptorsForSend(arrayOf(pfd.fileDescriptor))
+                sock.outputStream.write(byteArrayOf(1))
+                sock.outputStream.flush()
+                val ack = sock.inputStream.read()
+                ack == 1
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "sendTunFd retry: ${e.message}")
+            false
+        }
+    }
+
+    private fun stopVpn() {
+        isRunning = false
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onDestroy() {
+        stopVpn()
+        super.onDestroy()
+    }
+
+    override fun onRevoke() {
+        stopVpn()
+        super.onRevoke()
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr?.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "kot VPN", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val pi = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("kot")
+            .setContentText(text)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+}

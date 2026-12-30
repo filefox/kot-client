@@ -1,0 +1,16 @@
+{
+  "name": "kot-client",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Cross-platform Tauri v2 client for kot v3.0.0 (Windows, Android, Linux, macOS)",
+  "license": "MPL-2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "build:core": "bash scripts/build-core.sh",
+    "build:android": "bash scripts/build-android.sh",
+    "build:desktop": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

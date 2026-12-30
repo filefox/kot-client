@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN" translate="no">
+<head>
+  <meta charset="UTF-8">
+  <meta name="google" content="notranslate">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>kot</title>
+  <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="128x128" href="favicon.png">
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Desktop sidebar / Mobile bottom nav -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7v6c0 5.5 3.8 8.7 9 9 5.2-.3 9-3.5 9-9V7l-9-5z"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/></svg>
+        </div>
+        <div>
+          <div class="brand-name">kot</div>
+          <div class="brand-sub" id="sidebar-version">v3.0 Client</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="main-nav">
+        <button class="nav-item active" data-tab="dashboard">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="3" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/></svg>
+          <span>总览</span>
+        </button>
+        <button class="nav-item" data-tab="nodes">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><circle cx="7" cy="6.5" r="1" fill="currentColor" stroke="none"/><circle cx="7" cy="17.5" r="1" fill="currentColor" stroke="none"/><path d="M11 6.5h6M11 17.5h6"/></svg>
+          <span>节点</span>
+          <span class="nav-badge" id="nav-node-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="routing">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
+          <span>分流</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2.5" fill="var(--bg-elev)"/><circle cx="15" cy="17" r="2.5" fill="var(--bg-elev)"/></svg>
+          <span>设置</span>
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><polyline points="7.5 10 10.5 12.5 7.5 15"/><line x1="12.5" y1="15" x2="16.5" y2="15"/></svg>
+          <span>日志</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-chip" id="sidebar-status">
+          <span class="dot"></span>
+          <span id="sidebar-status-text">已停止</span>
+        </div>
+        <div class="footer-actions">
+          <button class="icon-btn" id="btn-theme" title="切换深浅主题">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="title-wrap">
+          <h1 id="page-title">运行总览</h1>
+          <p class="subtitle" id="page-subtitle">kot v3.0.0 多传输自主代理（Fake-TCP / UDP-H3 / XHTTP）</p>
+        </div>
+        <div class="topbar-actions">
+          <div class="seg" id="mode-switch" title="分流模式">
+            <button data-mode="rule" class="active">规则</button>
+            <button data-mode="global">全局</button>
+            <button data-mode="direct">直连</button>
+          </div>
+          <label class="switch-pill desktop-only" id="wrap-sysproxy" title="系统代理">
+            <input type="checkbox" id="top-sysproxy">
+            <span>系统代理</span>
+          </label>
+          <button class="btn btn-primary" id="btn-start-stop">启动</button>
+        </div>
+      </header>
+
+      <div id="banners" class="banners"></div>
+
+      <!-- DASHBOARD -->
+      <section class="tab-panel active" id="tab-dashboard">
+        <div class="mobile-hero">
+          <button class="hero-power" id="btn-mobile-power">
+            <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3v9"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+            <span id="mobile-power-label">点击连接</span>
+          </button>
+          <div class="mobile-hero-meta" id="mobile-hero-meta">kot v3.0.0 · 待机</div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="kpi-label">内核状态</div>
+            <div class="kpi-value" id="kpi-core-state">已停止</div>
+            <div class="kpi-meta mono" id="kpi-core-meta">等待启动</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">传输层 / 端口</div>
+            <div class="kpi-value" id="kpi-transport">auto</div>
+            <div class="kpi-meta mono" id="kpi-transport-meta">3 层自动回退</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">活跃流 / 吞吐</div>
+            <div class="kpi-value mono" id="kpi-streams">0 <span class="unit">流</span></div>
+            <div class="kpi-meta mono" id="kpi-traffic">Tx 0 B · Rx 0 B</div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">分流统计</div>
+            <div class="kpi-value mono" id="kpi-routing-count">0</div>
+            <div class="kpi-meta" id="kpi-routing-meta">直连 0 · 代理 0 · 拦截 0</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>快速入口与传输控制</h3>
+            <div class="head-actions">
+              <div class="seg seg-sm" id="tx-switch">
+                <button data-tx="auto" class="active">Auto</button>
+                <button data-tx="faketcp">Fake-TCP</button>
+                <button data-tx="udp">UDP-H3</button>
+                <button data-tx="xhttp">XHTTP</button>
+              </div>
+              <button class="btn btn-secondary btn-sm" id="btn-dash-import-uri">导入 kot://</button>
+              <button class="btn btn-primary btn-sm" id="btn-dash-add-node">+ 节点</button>
+            </div>
+          </div>
+          <div class="quick-proxy-bar">
+            <div class="proxy-pill"><span>Mixed</span><code class="mono" id="qp-mixed">127.0.0.1:7890</code><button class="btn btn-ghost btn-sm" data-copy="qp-mixed">复制</button></div>
+            <div class="proxy-pill"><span>DNS</span><code class="mono" id="qp-dns">127.0.0.1:1053</code></div>
+            <div class="env-mini">
+              <span class="pill" id="pill-platform">-</span>
+              <span class="pill" id="pill-core-ver">核心检测</span>
+              <span class="pill" id="pill-priv">权限</span>
+              <span class="pill" id="pill-tun">TUN</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>节点实时遥测</h3>
+            <div class="head-actions">
+              <button class="btn btn-secondary btn-sm" id="btn-dash-ping-all">测速</button>
+              <button class="btn btn-ghost btn-sm" id="btn-goto-nodes">管理</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>节点</th>
+                  <th>服务器</th>
+                  <th>传输层 / 端口</th>
+                  <th>SRTT / 丢包 / FEC</th>
+                  <th>速率</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="dash-nodes-body">
+                <tr><td colspan="6" class="empty-cell">暂无节点，点击「导入 kot://」或「+ 节点」开始</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- NODES -->
+      <section class="tab-panel" id="tab-nodes">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <button class="btn btn-primary" id="btn-add-node">+ 新增节点</button>
+            <button class="btn btn-secondary" id="btn-import-uri">导入 kot:// 链接</button>
+            <button class="btn btn-secondary" id="btn-nodes-ping-all">并发测速</button>
+          </div>
+          <span class="muted mono" id="nodes-cfg-path"></span>
+        </div>
+        <div class="card">
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>节点 / 分组</th>
+                  <th>服务器地址</th>
+                  <th>参数 / 端口范围</th>
+                  <th>延迟</th>
+                  <th style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody id="nodes-list-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ROUTING -->
+      <section class="tab-panel" id="tab-routing">
+        <div class="card">
+          <div class="card-head"><h3>kot v3.0.0 自主分流与均衡引擎</h3></div>
+          <div class="form-grid">
+            <label class="field">
+              <span>分流模式 (routing.mode)</span>
+              <select id="rt-mode">
+                <option value="rule">规则分流 (rule)</option>
+                <option value="global">全局代理 (global)</option>
+                <option value="direct">全部直连 (direct)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>多节点均衡策略 (routing.balancer)</span>
+              <select id="rt-balancer">
+                <option value="auto">auto（SRTT + 丢包 + 吞吐感知）</option>
+                <option value="fallback">fallback（主备故障转移）</option>
+                <option value="round-robin">round-robin（轮询）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>协议嗅探 (TLS SNI / HTTP / QUIC)</span>
+              <label class="toggle-inline"><input type="checkbox" id="rt-sniff"><span>启用 sniffing</span></label>
+            </label>
+            <label class="field">
+              <span>内置规则集 (builtin_rules)</span>
+              <label class="toggle-inline"><input type="checkbox" id="rt-builtin"><span>启用私有/局域网内置规则</span></label>
+            </label>
+            <label class="field">
+              <span>FakeIP 模式 (dns.fake_ip)</span>
+              <label class="toggle-inline"><input type="checkbox" id="dns-fakeip"><span>TUN 下启用防污染 FakeIP</span></label>
+            </label>
+            <label class="field">
+              <span>DNS 监听 (dns.listen)</span>
+              <input type="text" id="dns-listen" placeholder="127.0.0.1:1053">
+            </label>
+            <label class="field full">
+              <span>直连域名后缀 (direct_domains，逗号分隔)</span>
+              <input type="text" id="rt-direct-domains" placeholder="cn, localhost">
+            </label>
+            <label class="field full">
+              <span>代理域名后缀 (proxy_domains，逗号分隔)</span>
+              <input type="text" id="rt-proxy-domains" placeholder="openai.com, github.com">
+            </label>
+            <label class="field full">
+              <span>拦截域名后缀 (block_domains，逗号分隔)</span>
+              <input type="text" id="rt-block-domains" placeholder="">
+            </label>
+            <label class="field full">
+              <span>自定义规则 (routing.rules，每行一条，支持 DOMAIN/DOMAIN-SUFFIX/IP-CIDR/MATCH)</span>
+              <textarea id="rt-rules" class="code-editor small" placeholder="DOMAIN-SUFFIX,example.com,PROXY&#10;IP-CIDR,192.168.0.0/16,DIRECT"></textarea>
+            </label>
+            <div class="field full" style="align-items:flex-end">
+              <button class="btn btn-primary" id="btn-save-routing">保存并热重载</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="balancer-card">
+          <div class="card-head"><h3>均衡器实时评分</h3></div>
+          <div id="balancer-scores" class="scores-grid">
+            <span class="muted">启动后显示各节点健康状态与信道评分</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SETTINGS -->
+      <section class="tab-panel" id="tab-settings">
+        <div class="settings-grid">
+          <div class="card">
+            <div class="card-head"><h3>客户端与平台设置</h3></div>
+            <div class="form-grid">
+              <label class="field">
+                <span>Mixed 混合端口</span>
+                <input type="number" id="set-mixed-port" min="1" max="65535" value="7890">
+              </label>
+              <label class="field">
+                <span>允许局域网 (0.0.0.0)</span>
+                <select id="set-allow-lan"><option value="false">仅本机</option><option value="true">允许 LAN</option></select>
+              </label>
+              <label class="field full">
+                <span>kot 核心二进制路径（留空自动探测）</span>
+                <input type="text" id="set-kot-bin" placeholder="自动探测 kot / kot.exe / libkot.so">
+              </label>
+              <label class="field full">
+                <span>延迟检测 URL</span>
+                <input type="text" id="set-delay-url">
+              </label>
+              <label class="field">
+                <span>启动时自动开启内核</span>
+                <label class="toggle-inline"><input type="checkbox" id="set-autostart-core"><span>启用</span></label>
+              </label>
+              <label class="field">
+                <span>桌面 TUN 虚拟网卡</span>
+                <label class="toggle-inline"><input type="checkbox" id="set-tun-enabled"><span>启用 gVisor TUN</span></label>
+              </label>
+
+              <div class="field full android-only" id="android-settings-box">
+                <div class="sub-box">
+                  <h4>Android 专属设置</h4>
+                  <div class="form-grid">
+                    <label class="field">
+                      <span>运行模式</span>
+                      <select id="and-mode">
+                        <option value="vpn">VPN 全局隧道（免 Root）</option>
+                        <option value="proxy">仅本地代理（127.0.0.1:7890）</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>Root Fake-TCP 加速</span>
+                      <label class="toggle-inline"><input type="checkbox" id="and-root"><span>检测到 Root 时启用 Tier-1</span></label>
+                    </label>
+                    <label class="field">
+                      <span>绕过局域网</span>
+                      <label class="toggle-inline"><input type="checkbox" id="and-bypass-lan"><span>直连私有网段</span></label>
+                    </label>
+                    <label class="field">
+                      <span>VPN MTU</span>
+                      <input type="number" id="and-mtu" min="1280" max="9000" value="1500">
+                    </label>
+                    <label class="field full">
+                      <span>分应用模式</span>
+                      <select id="and-per-app-mode">
+                        <option value="all">全部应用走 VPN</option>
+                        <option value="allow">仅代理指定包名</option>
+                        <option value="bypass">绕过指定包名</option>
+                      </select>
+                    </label>
+                    <label class="field full">
+                      <span>包名列表（每行一个）</span>
+                      <textarea id="and-per-app-pkgs" class="code-editor small" placeholder="com.android.chrome"></textarea>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="field full" style="align-items:flex-end">
+                <button class="btn btn-primary" id="btn-save-app-settings">保存客户端设置</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>全局传输 / KCP / PQ TLS</h3>
+              <span class="pill ok">kot v3.0.0</span>
+            </div>
+            <div class="form-grid">
+              <label class="field full">
+                <span>全局 PSK</span>
+                <div class="input-row">
+                  <input type="password" id="kot-psk">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-gen-psk">生成</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>传输模式 (transport)</span>
+                <select id="kot-transport">
+                  <option value="auto">auto（Fake-TCP → UDP-H3 → XHTTP）</option>
+                  <option value="faketcp">faketcp（需 Root/Admin/WinDivert/Npcap）</option>
+                  <option value="udp">udp（免特权 QUIC/H3 伪装）</option>
+                  <option value="xhttp">xhttp（免特权 HTTP/2 分流）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>加密算法 (cipher)</span>
+                <select id="kot-cipher">
+                  <option value="auto">auto（推荐）</option>
+                  <option value="aes-128-gcm">aes-128-gcm</option>
+                  <option value="aes-256-gcm">aes-256-gcm</option>
+                  <option value="chacha20-poly1305">chacha20-poly1305</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>PQ TLS 1.3 伪装</span>
+                <label class="toggle-inline"><input type="checkbox" id="kot-tls-enabled"><span>启用 X25519MLKEM768</span></label>
+              </label>
+              <label class="field">
+                <span>浏览器指纹</span>
+                <select id="kot-fp">
+                  <option value="chrome">chrome (155 / QUIC 146)</option>
+                  <option value="firefox">firefox (148)</option>
+                  <option value="safari">safari (26.3)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>TLS SNI</span>
+                <input type="text" id="kot-sni" placeholder="www.microsoft.com">
+              </label>
+              <label class="field">
+                <span>条带管道 (stripe_conns)</span>
+                <select id="kot-stripe">
+                  <option value="auto">auto（自适应）</option>
+                  <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option>
+                  <option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>初始带宽 bandwidth_mbps</span>
+                <input type="number" id="kot-bw" min="0" max="10000" placeholder="0 = 自动探测">
+              </label>
+              <label class="field">
+                <span>总上限 max_bandwidth_mbps</span>
+                <input type="number" id="kot-max-bw" min="0" max="10000" placeholder="1000">
+              </label>
+              <label class="field">
+                <span>下行上限 max_down_mbps</span>
+                <input type="number" id="kot-max-down" min="0" max="10000" placeholder="0 = 不单独限制">
+              </label>
+              <label class="field">
+                <span>上行上限 max_up_mbps</span>
+                <input type="number" id="kot-max-up" min="0" max="10000" placeholder="0 = 不单独限制">
+              </label>
+              <label class="field">
+                <span>Auto-Tune (Brutal/BBR)</span>
+                <label class="toggle-inline"><input type="checkbox" id="kot-auto-tune"><span>启用自适应</span></label>
+              </label>
+              <label class="field">
+                <span>Auto-FEC (StreamFEC)</span>
+                <label class="toggle-inline"><input type="checkbox" id="kot-auto-fec"><span>0%..95% 动态纠错</span></label>
+              </label>
+              <label class="field">
+                <span>原生零队头阻塞 UDP</span>
+                <label class="toggle-inline"><input type="checkbox" id="kot-datagram"><span>datagram.enabled</span></label>
+              </label>
+              <label class="field">
+                <span>MTU (256–1423)</span>
+                <input type="number" id="kot-mtu" min="256" max="1435" value="1350">
+              </label>
+              <label class="field full">
+                <span>绑定出网网卡 interface（留空自动探测）</span>
+                <input type="text" id="kot-interface" list="nic-list" placeholder="留空自动探测">
+                <datalist id="nic-list"></datalist>
+              </label>
+              <div class="field full" style="align-items:flex-end">
+                <div class="head-actions">
+                  <button class="btn btn-secondary" id="btn-save-kot-only">仅保存</button>
+                  <button class="btn btn-primary" id="btn-save-kot-restart">保存并重启</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <details id="raw-yaml-box">
+            <summary style="cursor:pointer;font-weight:600;font-size:14px">直接编辑原始 client.yaml（完整 kot v3.0.0 配置）</summary>
+            <div style="margin-top:12px">
+              <textarea id="raw-yaml-editor" class="code-editor large" spellcheck="false"></textarea>
+              <div class="head-actions" style="justify-content:flex-end;margin-top:10px">
+                <button class="btn btn-secondary btn-sm" id="btn-reload-raw">重新加载</button>
+                <button class="btn btn-secondary btn-sm" id="btn-save-raw">仅保存 YAML</button>
+                <button class="btn btn-primary btn-sm" id="btn-save-raw-restart">保存并重启</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- LOGS -->
+      <section class="tab-panel" id="tab-logs">
+        <div class="card logs-card">
+          <div class="card-head">
+            <div class="head-actions">
+              <select id="log-src" class="compact-select">
+                <option value="all">全部来源</option>
+                <option value="kot">kot 核心</option>
+                <option value="kotctl">kotctl</option>
+                <option value="tun">TUN 桥接</option>
+              </select>
+              <select id="log-lvl" class="compact-select">
+                <option value="all">全部级别</option>
+                <option value="info">INFO</option>
+                <option value="stats">STATS</option>
+                <option value="warn">WARN</option>
+                <option value="error">ERROR</option>
+              </select>
+              <input type="text" id="log-kw" class="compact-input" placeholder="筛选关键字...">
+            </div>
+            <button class="btn btn-secondary btn-sm" id="btn-clear-logs">清空</button>
+          </div>
+          <div id="log-viewer" class="log-viewer mono"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: NODE -->
+  <div class="modal-backdrop hidden" id="node-modal">
+    <div class="modal">
+      <div class="modal-head"><h3 id="node-modal-title">新增节点</h3><button class="icon-btn" id="node-close">&times;</button></div>
+      <form id="node-form" class="form-grid">
+        <input type="hidden" id="node-idx" value="-1">
+        <label class="field"><span>节点名称 *</span><input type="text" id="node-name" required placeholder="jp-1"></label>
+        <label class="field"><span>分组（可选）</span><input type="text" id="node-group" placeholder="日本"></label>
+        <label class="field full"><span>服务器地址 *</span><input type="text" id="node-addr" required placeholder="jp.example.com:443"></label>
+        <label class="field full"><span>额外端口 / 范围 (server_ports，逗号分隔)</span><input type="text" id="node-ports" placeholder="40443, 41000-41050"></label>
+        <label class="field"><span>独立 PSK（可选）</span><input type="password" id="node-psk" placeholder="继承全局"></label>
+        <label class="field">
+          <span>传输模式覆写</span>
+          <select id="node-tx">
+            <option value="">继承全局</option>
+            <option value="auto">auto</option>
+            <option value="faketcp">faketcp</option>
+            <option value="udp">udp</option>
+            <option value="xhttp">xhttp</option>
+          </select>
+        </label>
+        <label class="field"><span>HTTP 独立端口（可选）</span><input type="text" id="node-http" placeholder="留空仅走 Mixed"></label>
+        <label class="field"><span>SOCKS5 独立端口（可选）</span><input type="text" id="node-socks5" placeholder="留空仅走 Mixed"></label>
+        <label class="field"><span>VLESS 独立端口（可选）</span><input type="text" id="node-vless" placeholder="留空不启用"></label>
+        <label class="field"><span>VLESS UUID</span><input type="text" id="node-uuid" placeholder="自动或手动填写"></label>
+        <label class="field"><span>带宽 bandwidth_mbps</span><input type="number" id="node-bw" min="0" max="10000" placeholder="继承全局"></label>
+        <label class="field"><span>上限 max_bandwidth_mbps</span><input type="number" id="node-max-bw" min="0" max="10000" placeholder="继承全局"></label>
+        <label class="field"><span>条带 stripe_conns</span><input type="text" id="node-stripe" placeholder="auto 或 1-8"></label>
+        <label class="field"><span>独立 SNI</span><input type="text" id="node-sni" placeholder="继承全局"></label>
+        <div class="modal-foot full">
+          <button type="button" class="btn btn-ghost" id="node-cancel">取消</button>
+          <button type="submit" class="btn btn-primary">保存节点</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: IMPORT kot:// URI -->
+  <div class="modal-backdrop hidden" id="uri-modal">
+    <div class="modal">
+      <div class="modal-head"><h3>导入 kot:// 分享链接</h3><button class="icon-btn" id="uri-close">&times;</button></div>
+      <form id="uri-form" class="form-grid">
+        <label class="field full">
+          <span>粘贴一条或多条 kot:// 链接（每行一条，支持 kot init / kot share 生成的链接）</span>
+          <textarea id="uri-text" class="code-editor small" placeholder="kot://PSK@example.com:443?ports=40443#jp-node"></textarea>
+        </label>
+        <div class="modal-foot full">
+          <button type="button" class="btn btn-ghost" id="uri-cancel">取消</button>
+          <button type="submit" class="btn btn-primary">导入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="app.js"></script>
+</body>
+</html>

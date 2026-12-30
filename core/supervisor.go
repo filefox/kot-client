@@ -1,0 +1,518 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	StateStopped  = "stopped"
+	StateStarting = "starting"
+	StateRunning  = "running"
+	StateError    = "error"
+)
+
+var semverRe = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
+
+type CoreStatus struct {
+	State              string `json:"state"`
+	Error              string `json:"error,omitempty"`
+	PID                int    `json:"pid,omitempty"`
+	BinaryPath         string `json:"binary_path"`
+	Found              bool   `json:"found"`
+	IsLegacyCore       bool   `json:"is_legacy_core"`
+	RunningAsRoot      bool   `json:"running_as_root"`
+	Version            string `json:"version,omitempty"`
+	VersionTag         string `json:"version_tag,omitempty"`
+	RecommendedVersion string `json:"recommended_version"`
+	UpdateRecommended  bool   `json:"update_recommended"`
+}
+
+// KotStatusSnapshot mirrors kot v3.0.0's /status.json endpoint payload.
+type KotStatusSnapshot struct {
+	TxPackets     uint64                `json:"tx_packets"`
+	RxPackets     uint64                `json:"rx_packets"`
+	TxBytes       uint64                `json:"tx_bytes"`
+	RxBytes       uint64                `json:"rx_bytes"`
+	AuthDrops     uint64                `json:"auth_drops"`
+	RxQueueDrops  uint64                `json:"rx_queue_drops"`
+	ActiveStreams int64                 `json:"active_streams"`
+	Reconnects    uint64                `json:"reconnects"`
+	Endpoints     []KotEndpointStatus   `json:"endpoints"`
+	Routing       *KotRoutingSnapshot   `json:"routing,omitempty"`
+}
+
+type KotEndpointStatus struct {
+	Name           string  `json:"name"`
+	ServerAddr     string  `json:"server_addr"`
+	Transport      string  `json:"transport,omitempty"`
+	TransportTier  int     `json:"transport_tier,omitempty"`
+	ActivePort     uint16  `json:"active_port,omitempty"`
+	ActivePipes    int     `json:"active_pipes"`
+	HealthySlots   int     `json:"healthy_slots"`
+	SRTTMs         int32   `json:"srtt_ms"`
+	LossPct        float64 `json:"loss_pct"`
+	TargetMbps     float64 `json:"target_mbps"`
+	EffectiveMbps  float64 `json:"effective_mbps"`
+	WireMbps       float64 `json:"wire_mbps"`
+	ActiveFECPct   int     `json:"active_fec_pct"`
+	ParityShards   int     `json:"parity_shards"`
+	AdaptiveMTU    int     `json:"adaptive_mtu,omitempty"`
+	NativeDatagram bool    `json:"native_datagram,omitempty"`
+	Reinject       bool    `json:"reinject"`
+	ElasticStripe  bool    `json:"elastic_stripe"`
+}
+
+type KotRoutingSnapshot struct {
+	Mode           string             `json:"mode"`
+	Balancer       string             `json:"balancer"`
+	Selected       string             `json:"selected,omitempty"`
+	Scores         []KotEndpointScore `json:"scores,omitempty"`
+	DirectCount    uint64             `json:"direct_count"`
+	ProxyCount     uint64             `json:"proxy_count"`
+	BlockCount     uint64             `json:"block_count"`
+	TUNActive      bool               `json:"tun_active"`
+	TProxyActive   bool               `json:"tproxy_active"`
+	SysProxyActive bool               `json:"sysproxy_active"`
+}
+
+type KotEndpointScore struct {
+	Name    string  `json:"name"`
+	Score   float64 `json:"score"`
+	Healthy bool    `json:"healthy"`
+	SRTTMs  int32   `json:"srtt_ms"`
+	LossPct float64 `json:"loss_pct"`
+}
+
+type Supervisor struct {
+	dataDir string
+	logs    *LogBuffer
+	httpCli *http.Client
+
+	mu         sync.RWMutex
+	opMu       sync.Mutex
+	state      string
+	lastErr    string
+	cmd        *exec.Cmd
+	doneCh     chan struct{}
+	pid        int
+	binPath    string
+	isLegacy   bool
+	asRoot     bool
+	version    string
+	versionTag string
+
+	verCacheMu sync.Mutex
+	verPath    string
+	verMtime   int64
+	verSize    int64
+}
+
+func NewSupervisor(dataDir string, logs *LogBuffer) *Supervisor {
+	return &Supervisor{
+		dataDir: dataDir,
+		logs:    logs,
+		state:   StateStopped,
+		httpCli: &http.Client{Timeout: 1200 * time.Millisecond},
+	}
+}
+
+func ExtractVersionTag(raw string) string {
+	return semverRe.FindString(raw)
+}
+
+func parseSemver(v string) (int, int, int, bool) {
+	m := semverRe.FindStringSubmatch(v)
+	if len(m) != 4 {
+		return 0, 0, 0, false
+	}
+	maj, err1 := strconv.Atoi(m[1])
+	min, err2 := strconv.Atoi(m[2])
+	pat, err3 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return maj, min, pat, true
+}
+
+func IsOlderVersion(cur, want string) bool {
+	cMaj, cMin, cPat, ok1 := parseSemver(cur)
+	wMaj, wMin, wPat, ok2 := parseSemver(want)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if cMaj != wMaj {
+		return cMaj < wMaj
+	}
+	if cMin != wMin {
+		return cMin < wMin
+	}
+	return cPat < wPat
+}
+
+func (s *Supervisor) FindBinary(override string) (string, bool) {
+	if p := strings.TrimSpace(override); p != "" {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			legacy := strings.Contains(strings.ToLower(filepath.Base(p)), "kcp-over-tcp")
+			return p, legacy
+		}
+		return "", false
+	}
+	var names []string
+	switch runtime.GOOS {
+	case "windows":
+		names = []string{"kot.exe", "kot-windows-amd64.exe", "kcp-over-tcp.exe"}
+	case "android":
+		names = []string{"libkot.so", "kot", "libkcpovertcp.so"}
+	default:
+		names = []string{"kot", "libkot.so", "kcp-over-tcp"}
+	}
+	var dirs []string
+	if exe, err := os.Executable(); err == nil {
+		d := filepath.Dir(exe)
+		dirs = append(dirs, d, filepath.Join(d, "bin"), filepath.Join(d, "binaries"))
+	}
+	dirs = append(dirs, filepath.Join(s.dataDir, "bin"), s.dataDir)
+	if runtime.GOOS == "windows" {
+		pd := os.Getenv("ProgramData")
+		if pd == "" {
+			pd = `C:\ProgramData`
+		}
+		dirs = append(dirs, filepath.Join(pd, "kot"), filepath.Join(pd, "kcp-over-tcp"))
+	}
+	for _, d := range dirs {
+		for _, n := range names {
+			cand := filepath.Join(d, n)
+			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+				return cand, strings.Contains(strings.ToLower(n), "kcp-over-tcp") || strings.Contains(strings.ToLower(n), "kcpovertcp")
+			}
+		}
+	}
+	for _, n := range names {
+		if p, err := exec.LookPath(n); err == nil {
+			return p, strings.Contains(strings.ToLower(n), "kcp-over-tcp")
+		}
+	}
+	return "", false
+}
+
+func (s *Supervisor) probeVersion(bin string) (string, string) {
+	if bin == "" {
+		return "", ""
+	}
+	fi, err := os.Stat(bin)
+	if err != nil || fi.IsDir() {
+		return "", ""
+	}
+	mtime := fi.ModTime().UnixNano()
+	size := fi.Size()
+
+	s.verCacheMu.Lock()
+	defer s.verCacheMu.Unlock()
+	if s.verPath == bin && s.verMtime == mtime && s.verSize == size && s.version != "" {
+		return s.version, s.versionTag
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "version")
+	HideCmdWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		// Fallback for legacy kcp-over-tcp v1.x
+		cmd2 := exec.CommandContext(ctx, bin, "--version")
+		HideCmdWindow(cmd2)
+		out, err = cmd2.Output()
+		if err != nil {
+			return "", ""
+		}
+	}
+	ver := strings.TrimSpace(string(out))
+	tag := ExtractVersionTag(ver)
+	s.verPath = bin
+	s.verMtime = mtime
+	s.verSize = size
+	s.mu.Lock()
+	s.version = ver
+	s.versionTag = tag
+	s.mu.Unlock()
+	return ver, tag
+}
+
+func (s *Supervisor) Status(overridePath string) CoreStatus {
+	s.mu.RLock()
+	st := CoreStatus{
+		State:              s.state,
+		Error:              s.lastErr,
+		PID:                s.pid,
+		BinaryPath:         s.binPath,
+		IsLegacyCore:       s.isLegacy,
+		RunningAsRoot:      s.asRoot,
+		Version:            s.version,
+		VersionTag:         s.versionTag,
+		RecommendedVersion: RecommendedCoreVersion,
+	}
+	s.mu.RUnlock()
+
+	if st.State != StateRunning && st.State != StateStarting {
+		bin, legacy := s.FindBinary(overridePath)
+		st.BinaryPath = bin
+		st.IsLegacyCore = legacy
+	} else if st.BinaryPath == "" {
+		bin, legacy := s.FindBinary(overridePath)
+		st.BinaryPath = bin
+		st.IsLegacyCore = legacy
+	}
+	if st.BinaryPath != "" {
+		if _, err := os.Stat(st.BinaryPath); err == nil {
+			st.Found = true
+			ver, tag := s.probeVersion(st.BinaryPath)
+			if ver != "" {
+				st.Version = ver
+				st.VersionTag = tag
+			}
+		}
+	}
+	if st.VersionTag != "" {
+		st.UpdateRecommended = IsOlderVersion(st.VersionTag, RecommendedCoreVersion)
+	}
+	return st
+}
+
+func (s *Supervisor) Start(settings AppSettings) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.RLock()
+	cur := s.state
+	s.mu.RUnlock()
+	if cur == StateRunning || cur == StateStarting {
+		return nil
+	}
+	bin, legacy := s.FindBinary(settings.KotBinaryPath)
+	if bin == "" {
+		err := errors.New("未找到 kot 核心二进制（kot / kot.exe / libkot.so）")
+		s.mu.Lock()
+		s.state = StateError
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
+	cfg, _, exists, err := LoadKotConfig(settings.KotConfigPath)
+	if err != nil {
+		return fmt.Errorf("读取配置失败: %w", err)
+	}
+	if !exists {
+		return errors.New("尚未创建 client.yaml，请先添加至少一个节点")
+	}
+	if err := cfg.Validate(true); err != nil {
+		s.mu.Lock()
+		s.state = StateError
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
+
+	ver, tag := s.probeVersion(bin)
+	useRoot := runtime.GOOS == "android" && settings.AndroidUseRoot && !IsPrivileged() &&
+		(cfg.Transport == "" || cfg.Transport == "auto" || cfg.Transport == "faketcp")
+	effectivePriv := IsPrivileged() || useRoot
+
+	autoFW := effectivePriv && cfg.Transport != "udp" && cfg.Transport != "xhttp"
+	fwBack := "auto"
+	if runtime.GOOS == "windows" {
+		fwBack = "netsh"
+	}
+	coreArgs := []string{
+		"client",
+		"-c", settings.KotConfigPath,
+		fmt.Sprintf("--auto-firewall=%v", autoFW),
+		"--firewall-backend", fwBack,
+		"--stats-interval", "30s",
+	}
+
+	var cmd *exec.Cmd
+	if useRoot {
+		quoted := shellQuote(bin)
+		for _, a := range coreArgs {
+			quoted += " " + shellQuote(a)
+		}
+		cmd = exec.Command("su", "-c", quoted)
+	} else {
+		cmd = exec.Command(bin, coreArgs...)
+	}
+	HideCmdWindow(cmd)
+	w := s.logs.Writer("kot")
+	cmd.Stdout = w
+	cmd.Stderr = w
+
+	s.mu.Lock()
+	s.state = StateStarting
+	s.lastErr = ""
+	s.binPath = bin
+	s.isLegacy = legacy
+	s.asRoot = effectivePriv
+	if ver != "" {
+		s.version = ver
+		s.versionTag = tag
+	}
+	s.mu.Unlock()
+
+	if err := cmd.Start(); err != nil {
+		s.mu.Lock()
+		s.state = StateError
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		s.logs.Add("kot", "failed to start: "+err.Error())
+		return err
+	}
+
+	done := make(chan struct{})
+	s.mu.Lock()
+	s.cmd = cmd
+	s.doneCh = done
+	s.pid = cmd.Process.Pid
+	s.state = StateRunning
+	s.mu.Unlock()
+
+	modeDesc := "unprivileged"
+	if effectivePriv {
+		modeDesc = "privileged"
+	}
+	s.logs.Add("kot", fmt.Sprintf("started %s %s (%s, auto_fw=%v, PID=%d)", filepath.Base(bin), tag, modeDesc, autoFW, cmd.Process.Pid))
+
+	go func(c *exec.Cmd, ch chan struct{}) {
+		defer close(ch)
+		err := c.Wait()
+		s.mu.Lock()
+		if s.cmd == c {
+			s.cmd = nil
+			s.doneCh = nil
+			s.pid = 0
+			if err != nil && s.state != StateStopped {
+				s.state = StateError
+				s.lastErr = err.Error()
+				s.logs.Add("kot", "exited with error: "+err.Error())
+			} else {
+				s.state = StateStopped
+				s.logs.Add("kot", "stopped")
+			}
+		}
+		s.mu.Unlock()
+	}(cmd, done)
+
+	select {
+	case <-done:
+		s.mu.RLock()
+		errMsg := s.lastErr
+		s.mu.RUnlock()
+		if errMsg == "" {
+			errMsg = "kot 启动后立即退出，请查看实时日志"
+		}
+		return errors.New(errMsg)
+	case <-time.After(350 * time.Millisecond):
+		return nil
+	}
+}
+
+func (s *Supervisor) HotReload(settings AppSettings) error {
+	s.mu.RLock()
+	cmd := s.cmd
+	st := s.state
+	asRoot := s.asRoot
+	s.mu.RUnlock()
+	if st != StateRunning || cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	// On Unix/non-root, SIGHUP triggers kot v3.0.0 zero-downtime hot reload!
+	if !asRoot && SignalReload(cmd.Process) {
+		s.logs.Add("kotctl", "sent SIGHUP hot-reload to kot")
+		return nil
+	}
+	return s.Restart(settings)
+}
+
+func (s *Supervisor) Stop() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.mu.Lock()
+	c := s.cmd
+	done := s.doneCh
+	s.state = StateStopped
+	s.cmd = nil
+	s.doneCh = nil
+	s.pid = 0
+	s.mu.Unlock()
+	if c == nil || c.Process == nil {
+		return nil
+	}
+	graceful := false
+	if SignalTerminate(c.Process) && done != nil {
+		select {
+		case <-done:
+			graceful = true
+		case <-time.After(2500 * time.Millisecond):
+		}
+	}
+	if !graceful {
+		_ = c.Process.Kill()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		} else {
+			_, _ = c.Process.Wait()
+		}
+		CleanupFirewallRules()
+	}
+	return nil
+}
+
+func (s *Supervisor) Restart(settings AppSettings) error {
+	_ = s.Stop()
+	time.Sleep(250 * time.Millisecond)
+	return s.Start(settings)
+}
+
+// FetchTelemetry queries kot v3.0.0's clash_provider /status.json endpoint.
+func (s *Supervisor) FetchTelemetry(providerListen string) *KotStatusSnapshot {
+	listen := strings.TrimSpace(providerListen)
+	if listen == "" {
+		return nil
+	}
+	if strings.HasPrefix(listen, "0.0.0.0:") {
+		listen = "127.0.0.1:" + strings.TrimPrefix(listen, "0.0.0.0:")
+	} else if strings.HasPrefix(listen, "[::]:") {
+		listen = "127.0.0.1:" + strings.TrimPrefix(listen, "[::]:")
+	}
+	url := "http://" + listen + "/status.json"
+	resp, err := s.httpCli.Get(url)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var snap KotStatusSnapshot
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&snap); err != nil {
+		return nil
+	}
+	return &snap
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
