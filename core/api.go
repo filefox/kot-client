@@ -503,6 +503,7 @@ func (s *ControlServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 			ds.RawPrivReason = prev.RawPrivReason
 		}
 		ds.Normalize(s.dataDir)
+		setAndroidDNSServers(ds.AndroidDNS)
 		if err := SaveAppSettings(s.dataDir, ds); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

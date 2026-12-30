@@ -38,6 +38,7 @@ func main() {
 	sup := NewSupervisor(*dataDir, logs)
 
 	ds, _ := LoadAppSettings(*dataDir)
+	setAndroidDNSServers(ds.AndroidDNS)
 	if *kotBin != "" && ds.KotBinaryPath != *kotBin {
 		ds.KotBinaryPath = *kotBin
 		_ = SaveAppSettings(*dataDir, ds)

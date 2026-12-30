@@ -1056,7 +1056,15 @@
       const d = await api("/api/tools/cf-probe", { method: "POST", body: { targets, sni: sniDom ? `probe.${sniDom.replace(/^\*\./, "")}` : "" } });
       const res = d.results || [];
       $("cf-probe-summary").textContent = `完成：${res.filter((r) => r.ok).length}/${res.length} 可达`;
-      $("cf-probe-results").innerHTML = res.map((r) => `<span class="pill ${latencyClass(r.latency_ms, r.ok)} mono" title="${esc(r.error || "OK")}">${esc(r.target)} ${r.ok ? r.latency_ms + "ms" : "超时"}</span>`).join("");
+      const fmtProbeErr = (err) => {
+        const s = String(err || "").toLowerCase();
+        if (s.includes("no such host") || s.includes("lookup ")) return "DNS失败";
+        if (s.includes("eof") || s.includes("tls") || s.includes("certificate") || s.includes("handshake")) return "TLS失败";
+        if (s.includes("refused")) return "拒绝";
+        if (s.includes("timeout") || s.includes("deadline")) return "超时";
+        return "失败";
+      };
+      $("cf-probe-results").innerHTML = res.map((r) => `<span class="pill ${latencyClass(r.latency_ms, r.ok)} mono" title="${esc(r.error || "OK")}">${esc(r.target)} ${r.ok ? r.latency_ms + "ms" : fmtProbeErr(r.error)}</span>`).join("");
     } catch (e) { $("cf-probe-summary").textContent = ""; toast(e.message, "err"); }
   };
   async function saveCFConfig(restart) {

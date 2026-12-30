@@ -662,11 +662,18 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		cmd = exec.Command("su", "-c", quoted)
 	} else {
 		cmd = exec.Command(bin, coreArgs...)
+		var extraEnv []string
 		if skipRawProbe {
-			cmd.Env = append(os.Environ(),
+			extraEnv = append(extraEnv,
 				"KOT_SKIP_RAW_PROBE=1",
 				"KOT_SKIP_RAW_PROBE_REASON="+settings.RawPrivReason,
 			)
+		}
+		if runtime.GOOS == "android" && strings.TrimSpace(settings.AndroidDNS) != "" {
+			extraEnv = append(extraEnv, "KOT_DNS_SERVERS="+settings.AndroidDNS)
+		}
+		if len(extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), extraEnv...)
 		}
 	}
 	HideCmdWindow(cmd)
