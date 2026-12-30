@@ -582,8 +582,114 @@
         $("and-per-app-pkgs").value = (ds.android_per_app_pkgs || []).join("\n");
       }
       if (document.activeElement !== $("raw-yaml-editor")) $("raw-yaml-editor").value = kotRaw;
+      loadRuleSubscriptions();
     } catch {}
   }
+
+  // Open-source Clash Rule Subscriptions (default: Loyalsoldier/clash-rules)
+  let ruleSubs = [];
+  let ruleSubsBusy = false;
+
+  async function loadRuleSubscriptions() {
+    try {
+      const d = await api("/api/rules/subscriptions");
+      ruleSubs = d.subscriptions || [];
+      $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+      renderRuleSubs();
+    } catch {}
+  }
+
+  function renderRuleSubs() {
+    const tb = $("rule-subs-body");
+    if (!tb) return;
+    if (!ruleSubs.length) {
+      tb.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无规则集订阅，点击「恢复默认」加载 Loyalsoldier/clash-rules 或「从 GitHub 添加」</td></tr>`;
+      return;
+    }
+    tb.innerHTML = ruleSubs.map((sub, i) => {
+      const act = String(sub.action || "PROXY").toUpperCase();
+      const actCls = act === "DIRECT" ? "ok" : (act === "BLOCK" ? "err" : "warn");
+      const statusHtml = sub.last_error
+        ? `<span class="pill err">失败</span><span class="sub-err" title="${esc(sub.last_error)}">${esc(sub.last_error)}</span>`
+        : sub.entry_count
+          ? `<span class="pill ok mono">${sub.entry_count.toLocaleString()} 条</span><span class="sub-url">${esc(sub.last_updated || "")}</span>`
+          : `<span class="pill">未拉取</span>`;
+      return `<tr>
+        <td><input type="checkbox" data-rs-toggle="${i}" ${sub.enabled ? "checked" : ""}></td>
+        <td>
+          <strong>${esc(sub.name || sub.tag)}</strong>
+          <span class="badge-mini mono" style="margin-left:5px">${esc(sub.tag)}</span>
+          <span class="sub-url mono" title="${esc(sub.url)}">${esc(sub.url)}</span>
+        </td>
+        <td><span class="pill ${actCls} mono">${esc(act)}</span></td>
+        <td>${statusHtml}</td>
+        <td style="text-align:right">
+          <div class="row-actions">
+            <button class="btn btn-secondary btn-sm" data-rs-upd="${esc(sub.tag)}" ${ruleSubsBusy ? "disabled" : ""}>更新</button>
+            <button class="btn btn-ghost btn-sm" data-rs-del="${i}" ${ruleSubsBusy ? "disabled" : ""}>删除</button>
+          </div>
+        </td>
+      </tr>`;
+    }).join("");
+    tb.querySelectorAll("[data-rs-toggle]").forEach((el) => el.onchange = async () => {
+      ruleSubs[Number(el.dataset.rsToggle)].enabled = el.checked;
+      await saveRuleSubs();
+    });
+    tb.querySelectorAll("[data-rs-del]").forEach((el) => el.onclick = async () => {
+      const idx = Number(el.dataset.rsDel);
+      if (!confirm(`确定删除规则集订阅 ${ruleSubs[idx]?.tag}？`)) return;
+      ruleSubs.splice(idx, 1);
+      await saveRuleSubs();
+    });
+    tb.querySelectorAll("[data-rs-upd]").forEach((el) => el.onclick = () => updateRuleSubs(el.dataset.rsUpd));
+  }
+
+  async function saveRuleSubs(resetDefault = false) {
+    try {
+      const d = await api("/api/rules/subscriptions", {
+        method: "PUT",
+        body: resetDefault ? { reset_default: true } : { subscriptions: ruleSubs },
+      });
+      ruleSubs = d.subscriptions || [];
+      $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+      renderRuleSubs();
+      toast(resetDefault ? "已恢复 Loyalsoldier/clash-rules 默认订阅" : "规则集订阅已更新");
+      loadConfig();
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function updateRuleSubs(tag = "") {
+    if (ruleSubsBusy) return;
+    ruleSubsBusy = true;
+    const btn = $("btn-rs-update-all");
+    const oldText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = tag ? `正在更新 ${tag}...` : "正在从 GitHub 拉取...";
+    renderRuleSubs();
+    try {
+      const d = await api("/api/rules/subscriptions/update", { method: "POST", body: tag ? { tag } : {} });
+      ruleSubs = d.subscriptions || [];
+      $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+      const failMsg = (d.failed || []).length ? `，失败 ${d.failed.length} 项` : "";
+      toast(`已更新 ${d.updated} 个规则集${failMsg}`, (d.failed || []).length && !d.updated ? "err" : "ok");
+      loadConfig();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      ruleSubsBusy = false;
+      btn.disabled = false;
+      btn.textContent = oldText;
+      renderRuleSubs();
+    }
+  }
+  $("btn-rs-update-all").onclick = () => updateRuleSubs("");
+  $("btn-rs-reset").onclick = () => {
+    if (confirm("恢复为默认的 Loyalsoldier/clash-rules 6 项订阅？")) saveRuleSubs(true);
+  };
+  $("btn-rs-add-gh").onclick = () => {
+    $("clash-modal").classList.remove("hidden");
+    $("clash-url").focus();
+  };
 
   // Save Routing
   $("btn-save-routing").onclick = async () => {
@@ -608,11 +714,19 @@
     } catch (e) { toast(e.message, "err"); }
   };
 
-  // Clash Rules Importer
+  // Clash Rules Importer (supports GitHub URL, jsDelivr fallback, local file, pasted YAML)
   const closeClash = () => $("clash-modal").classList.add("hidden");
   $("btn-open-clash-import").onclick = () => $("clash-modal").classList.remove("hidden");
   $("clash-close").onclick = closeClash;
   $("clash-cancel").onclick = closeClash;
+  $("clash-preset-bar").querySelectorAll("[data-gh-url]").forEach((btn) => btn.onclick = () => {
+    $("clash-url").value = btn.dataset.ghUrl;
+    $("clash-tag").value = btn.dataset.ghTag || "";
+    $("clash-default-action").value = btn.dataset.ghAct || "PROXY";
+    $("clash-target").value = "ruleset";
+    $("clash-save-sub").checked = true;
+    toast(`已填入 ${btn.dataset.ghTag} (${btn.dataset.ghAct})`);
+  });
   $("clash-file").onchange = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
@@ -621,15 +735,38 @@
   };
   $("clash-form").onsubmit = async (e) => {
     e.preventDefault();
+    const url = $("clash-url").value.trim();
+    const text = $("clash-text").value;
+    if (!url && !text.trim()) return toast("请输入 GitHub 规则 URL、选择文件或粘贴规则文本", "err");
+    const submitBtn = $("clash-submit-btn");
+    const oldText = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = url && !text.trim() ? "正在从远程拉取..." : "正在解析...";
     try {
       const r = await api("/api/rules/import-clash", {
         method: "POST",
-        body: { text: $("clash-text").value, mode: $("clash-mode").value, default_action: $("clash-default-action").value },
+        body: {
+          url,
+          text,
+          mode: $("clash-mode").value,
+          target: $("clash-target").value,
+          tag: $("clash-tag").value.trim(),
+          default_action: $("clash-default-action").value,
+          save_subscription: $("clash-save-sub").checked,
+        },
       });
-      closeClash(); $("clash-text").value = ""; $("clash-file").value = "";
-      toast(`已导入 ${r.added} 条规则${r.skipped ? `（跳过 ${r.skipped} 条）` : ""}`);
+      closeClash();
+      $("clash-url").value = "";
+      $("clash-tag").value = "";
+      $("clash-text").value = "";
+      $("clash-file").value = "";
+      const kindLabel = r.mode === "ruleset"
+        ? `规则集 ${(r.tags || [r.tag]).filter(Boolean).join(", ")}`
+        : "规则列表";
+      toast(`已导入 ${r.added} 条到${kindLabel}${r.skipped ? `（跳过 ${r.skipped} 条）` : ""}`);
       loadConfig(); refreshStatus();
     } catch (err) { toast(err.message, "err"); }
+    finally { submitBtn.disabled = false; submitBtn.textContent = oldText; }
   };
   $("btn-preset-cn").onclick = () => {
     $("rt-mode").value = "rule";

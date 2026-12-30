@@ -487,22 +487,36 @@ type ForwardInbound struct {
 	Target string `yaml:"target" json:"target"`
 }
 
+// RuleSubscription defines a remote Clash/YAML rule-provider subscription compiled into kot rule_sets.
+type RuleSubscription struct {
+	Tag          string `json:"tag"`
+	Name         string `json:"name,omitempty"`
+	URL          string `json:"url"`
+	Action       string `json:"action"` // DIRECT | PROXY | BLOCK | PROXY:<name>
+	Enabled      bool   `json:"enabled"`
+	EntryCount   int    `json:"entry_count,omitempty"`
+	LastUpdated  string `json:"last_updated,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	DefaultBuilt bool   `json:"is_default,omitempty"`
+}
+
 // AppSettings stores UI & platform preferences separate from kot's client.yaml.
 type AppSettings struct {
-	KotBinaryPath       string            `json:"kot_binary_path"`
-	KotConfigPath       string            `json:"kot_config_path"`
-	AutoStartCore       bool              `json:"auto_start_core"`
-	AllowLAN            bool              `json:"allow_lan"`
-	DelayTestURL        string            `json:"delay_test_url"`
-	NodeGroups          map[string]string `json:"node_groups,omitempty"`
-	AndroidProxyMode    string            `json:"android_proxy_mode"` // vpn | proxy
-	AndroidUseRoot      bool              `json:"android_use_root"`
-	AndroidPerAppMode   string            `json:"android_per_app_mode"` // all | allow | bypass
-	AndroidPerAppPkgs   []string          `json:"android_per_app_pkgs,omitempty"`
-	AndroidBypassLAN    bool              `json:"android_bypass_lan"`
-	AndroidVPNMTU       int               `json:"android_vpn_mtu"`
-	AndroidDNS          string            `json:"android_dns"`
-	PreferSystemProxyOn bool              `json:"prefer_system_proxy"`
+	KotBinaryPath       string             `json:"kot_binary_path"`
+	KotConfigPath       string             `json:"kot_config_path"`
+	AutoStartCore       bool               `json:"auto_start_core"`
+	AllowLAN            bool               `json:"allow_lan"`
+	DelayTestURL        string             `json:"delay_test_url"`
+	NodeGroups          map[string]string  `json:"node_groups,omitempty"`
+	RuleSubscriptions   []RuleSubscription `json:"rule_subscriptions,omitempty"`
+	AndroidProxyMode    string             `json:"android_proxy_mode"` // vpn | proxy
+	AndroidUseRoot      bool               `json:"android_use_root"`
+	AndroidPerAppMode   string             `json:"android_per_app_mode"` // all | allow | bypass
+	AndroidPerAppPkgs   []string           `json:"android_per_app_pkgs,omitempty"`
+	AndroidBypassLAN    bool               `json:"android_bypass_lan"`
+	AndroidVPNMTU       int                `json:"android_vpn_mtu"`
+	AndroidDNS          string             `json:"android_dns"`
+	PreferSystemProxyOn bool               `json:"prefer_system_proxy"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -513,6 +527,7 @@ func DefaultAppSettings(dataDir string) AppSettings {
 		AutoStartCore:     true,
 		DelayTestURL:      "http://cp.cloudflare.com/generate_204",
 		NodeGroups:        map[string]string{},
+		RuleSubscriptions: DefaultRuleSubscriptions(),
 		AndroidProxyMode:  "vpn",
 		AndroidUseRoot:    false,
 		AndroidPerAppMode: "all",
@@ -532,6 +547,9 @@ func (s *AppSettings) Normalize(dataDir string) {
 	}
 	if s.NodeGroups == nil {
 		s.NodeGroups = map[string]string{}
+	}
+	if s.RuleSubscriptions == nil {
+		s.RuleSubscriptions = DefaultRuleSubscriptions()
 	}
 	switch s.AndroidProxyMode {
 	case "vpn", "proxy":

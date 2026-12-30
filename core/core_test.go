@@ -239,3 +239,98 @@ rules:
 		t.Fatalf("expected 1 skipped rule (PROCESS-NAME), got %v", res)
 	}
 }
+
+func TestNormalizeRuleURLAndDefaults(t *testing.T) {
+	prim, fb, err := normalizeRuleURL("https://github.com/Loyalsoldier/clash-rules/blob/release/direct.txt")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if prim != "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt" {
+		t.Fatalf("unexpected primary: %q", prim)
+	}
+	if fb != "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/direct.txt" {
+		t.Fatalf("unexpected fallback: %q", fb)
+	}
+	if _, _, err := normalizeRuleURL("file:///etc/passwd"); err == nil {
+		t.Fatalf("expected error for non-http scheme")
+	}
+
+	defs := DefaultRuleSubscriptions()
+	if len(defs) != 6 || defs[0].Tag != "reject" || defs[0].Action != "BLOCK" || defs[len(defs)-1].Tag != "proxy" {
+		t.Fatalf("unexpected default subscriptions: %+v", defs)
+	}
+}
+
+func TestRemoteClashURLImportAndSubscriptionUpdate(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("payload:\n  - '+.openai.com'\n  - 'github.com'\n  - '1.1.8.0/24'\n  - 'PROCESS-NAME,foo'\n"))
+	}))
+	defer mock.Close()
+
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	h := srv.routes()
+
+	// 1. Default subscriptions should be pre-populated with Loyalsoldier/clash-rules.
+	getRec := httptest.NewRecorder()
+	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/rules/subscriptions", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET subscriptions failed (%d): %s", getRec.Code, getRec.Body.String())
+	}
+	var getRes struct {
+		Subscriptions []RuleSubscription `json:"subscriptions"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getRes); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(getRes.Subscriptions) != 6 {
+		t.Fatalf("expected 6 default subscriptions, got %d", len(getRes.Subscriptions))
+	}
+
+	// 2. Import remote Clash payload YAML from URL -> compiles into rule_sets + saves subscription.
+	body, _ := json.Marshal(map[string]any{
+		"url":               mock.URL + "/custom-proxy.txt",
+		"target":            "auto",
+		"tag":               "custom-proxy",
+		"default_action":    "PROXY",
+		"save_subscription": true,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/rules/import-clash", bytes.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import remote clash failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	var res map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode import: %v", err)
+	}
+	if res["mode"] != "ruleset" || int(res["added"].(float64)) != 3 || int(res["skipped"].(float64)) != 1 {
+		t.Fatalf("unexpected import result: %v", res)
+	}
+	kc, _ := srv.KotConfig()
+	if len(kc.Routing.RuleSets) != 1 || kc.Routing.RuleSets[0].Tag != "custom-proxy" {
+		t.Fatalf("expected 1 active ruleset custom-proxy, got %+v", kc.Routing.RuleSets)
+	}
+
+	// 3. Update single subscription via POST /api/rules/subscriptions/update.
+	updBody, _ := json.Marshal(map[string]string{"tag": "custom-proxy"})
+	updRec := httptest.NewRecorder()
+	h.ServeHTTP(updRec, httptest.NewRequest(http.MethodPost, "/api/rules/subscriptions/update", bytes.NewReader(updBody)))
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update subscription failed (%d): %s", updRec.Code, updRec.Body.String())
+	}
+	var updRes struct {
+		Updated int `json:"updated"`
+	}
+	if err := json.Unmarshal(updRec.Body.Bytes(), &updRes); err != nil {
+		t.Fatalf("decode update: %v", err)
+	}
+	if updRes.Updated != 1 {
+		t.Fatalf("expected updated=1, got %+v", updRes)
+	}
+}

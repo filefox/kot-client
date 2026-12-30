@@ -141,6 +141,8 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/tools/ping-all", s.handlePingAll)
 	mux.HandleFunc("/api/tools/cf-probe", s.handleCFProbe)
 	mux.HandleFunc("/api/rules/import-clash", s.handleImportClashRules)
+	mux.HandleFunc("/api/rules/subscriptions", s.handleRuleSubscriptions)
+	mux.HandleFunc("/api/rules/subscriptions/update", s.handleRuleSubscriptionsUpdate)
 	return mux
 }
 
@@ -919,15 +921,36 @@ func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var body struct {
-		Text          string `json:"text"`
-		Mode          string `json:"mode"` // append | replace
-		DefaultAction string `json:"default_action"`
+		URL              string `json:"url"`
+		Text             string `json:"text"`
+		Mode             string `json:"mode"`   // append | replace
+		Target           string `json:"target"` // auto | rules | ruleset
+		Tag              string `json:"tag"`
+		DefaultAction    string `json:"default_action"`
+		SaveSubscription bool   `json:"save_subscription"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	lines := parseClashRuleLines(body.Text)
+
+	sourceURL := strings.TrimSpace(body.URL)
+	usedURL := ""
+	rawText := body.Text
+	if strings.TrimSpace(rawText) == "" && sourceURL != "" {
+		data, actual, err := fetchRemoteRules(r.Context(), sourceURL)
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		rawText = string(data)
+		usedURL = actual
+		if normPrimary, _, err := normalizeRuleURL(sourceURL); err == nil {
+			sourceURL = normPrimary
+		}
+	}
+
+	lines, kind := parseClashDocument(rawText)
 	if len(lines) == 0 {
 		writeErr(w, http.StatusBadRequest, "未解析到任何 Clash 规则行")
 		return
@@ -940,6 +963,129 @@ func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Re
 	fallback := strings.ToUpper(strings.TrimSpace(body.DefaultAction))
 	if fallback != "DIRECT" && fallback != "BLOCK" {
 		fallback = "PROXY"
+	}
+
+	targetMode := strings.ToLower(strings.TrimSpace(body.Target))
+	if targetMode == "" {
+		targetMode = "auto"
+	}
+
+	useRuleSet := targetMode == "ruleset" || (targetMode == "auto" && (kind == "payload" || len(lines) > 500))
+	if useRuleSet {
+		baseTag := sanitizeRuleTag(body.Tag)
+		if strings.TrimSpace(body.Tag) == "" {
+			if sourceURL != "" {
+				baseTag = inferTagFromURL(sourceURL)
+			} else {
+				baseTag = "imported-clash"
+			}
+		}
+
+		// Handle mixed-action `rules:` YAML by splitting into per-action rule_set files.
+		if kind == "rules" {
+			buckets, skipped := splitMixedRulesByAction(lines, epNames, fallback)
+			totalAdded := 0
+			createdTags := []string{}
+			now := time.Now().Format("2006-01-02 15:04:05")
+			for _, act := range []string{"BLOCK", "DIRECT", "PROXY"} {
+				entries := buckets[act]
+				if len(entries) == 0 {
+					continue
+				}
+				compiled, count, sk := compileRuleSetEntries(entries)
+				skipped += sk
+				if count == 0 {
+					continue
+				}
+				bTag := formatRuleBucketName(baseTag, act)
+				p, err := writeCompiledRuleSet(s.dataDir, bTag, compiled)
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				kc.Routing.RuleSets = upsertRuleSetConfig(kc.Routing.RuleSets, RuleSetConfig{
+					Tag:    bTag,
+					Path:   p,
+					Action: act,
+				})
+				createdTags = append(createdTags, bTag)
+				totalAdded += count
+				if body.SaveSubscription && sourceURL != "" && act == fallback {
+					s.upsertRuleSubscription(RuleSubscription{
+						Tag:         bTag,
+						Name:        bTag,
+						URL:         sourceURL,
+						Action:      act,
+						Enabled:     true,
+						EntryCount:  count,
+						LastUpdated: now,
+					})
+				}
+			}
+			if totalAdded == 0 {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("未找到 kot 支持的规则（已跳过 %d 条不兼容规则）", skipped))
+				return
+			}
+			if _, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":              true,
+				"mode":            "ruleset",
+				"tags":            createdTags,
+				"source_url":      usedURL,
+				"added":           totalAdded,
+				"skipped":         skipped,
+				"active_rulesets": len(kc.Routing.RuleSets),
+			})
+			return
+		}
+
+		// Standard rule-provider (`payload:` or plain list) -> single compiled .list file.
+		compiled, count, skipped := compileRuleSetEntries(lines)
+		if count == 0 {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("未解析到有效域名或 CIDR 规则（已跳过 %d 条）", skipped))
+			return
+		}
+		p, err := writeCompiledRuleSet(s.dataDir, baseTag, compiled)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		now := time.Now().Format("2006-01-02 15:04:05")
+		if body.SaveSubscription && sourceURL != "" {
+			s.upsertRuleSubscription(RuleSubscription{
+				Tag:         baseTag,
+				Name:        baseTag,
+				URL:         sourceURL,
+				Action:      fallback,
+				Enabled:     true,
+				EntryCount:  count,
+				LastUpdated: now,
+			})
+			s.syncRuleSetsFromSubscriptions(&kc, s.Settings().RuleSubscriptions)
+		} else {
+			kc.Routing.RuleSets = upsertRuleSetConfig(kc.Routing.RuleSets, RuleSetConfig{
+				Tag:    baseTag,
+				Path:   p,
+				Action: fallback,
+			})
+		}
+		if _, err := s.saveAndMaybeReload(kc, s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"mode":            "ruleset",
+			"tag":             baseTag,
+			"source_url":      usedURL,
+			"added":           count,
+			"skipped":         skipped,
+			"active_rulesets": len(kc.Routing.RuleSets),
+		})
+		return
 	}
 
 	var converted []string
@@ -983,7 +1129,7 @@ func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Re
 			}
 			converted = append(converted, fmt.Sprintf("%s,%s,%s", typ, val, act))
 		case "DST-PORT":
-			if pn, err := strconv.Atoi(val); err != nil || pn < 1 || pn > 65535 {
+			if !validPortString(val) {
 				skipped++
 				continue
 			}
@@ -1035,12 +1181,24 @@ func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Re
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
+		"mode":                "rules",
+		"source_url":          usedURL,
 		"added":               added,
 		"skipped":             skipped,
 		"direct_domain_added": directDomainAdded,
 		"total_rules":         len(kc.Routing.Rules),
 		"rules":               kc.Routing.Rules,
 	})
+}
+
+func upsertRuleSetConfig(list []RuleSetConfig, item RuleSetConfig) []RuleSetConfig {
+	for i := range list {
+		if strings.EqualFold(list[i].Tag, item.Tag) || list[i].Path == item.Path {
+			list[i] = item
+			return list
+		}
+	}
+	return append(list, item)
 }
 
 func sliceContainsFold(list []string, target string) bool {

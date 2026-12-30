@@ -286,6 +286,26 @@
 
         <div class="card">
           <div class="card-head">
+            <div>
+              <h3>开源规则集订阅 <span class="nav-badge mono" id="rs-active-badge">0</span></h3>
+              <p class="card-desc">默认预置 <b>Loyalsoldier/clash-rules</b>（GitHub 29.9k+ ⭐ 最受欢迎开源分流规则，编译为高速 Trie，支持 jsDelivr 自动回退）</p>
+            </div>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" id="btn-rs-reset">恢复默认</button>
+              <button class="btn btn-secondary btn-sm" id="btn-rs-add-gh">从 GitHub 添加</button>
+              <button class="btn btn-primary btn-sm" id="btn-rs-update-all">一键拉取 / 更新全部</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>启用</th><th>规则集</th><th>动作</th><th>状态 / 条目</th><th style="text-align:right">操作</th></tr></thead>
+              <tbody id="rule-subs-body"><tr><td colspan="5" class="empty-cell">加载中...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <h3>自定义规则列表 <span class="nav-badge mono" id="rt-total-badge">0</span></h3>
             <div class="head-actions">
               <input type="text" id="rule-search" class="compact-input" placeholder="筛选规则...">
@@ -724,34 +744,63 @@
   <!-- MODAL: IMPORT CLASH RULES -->
   <div class="modal-backdrop hidden" id="clash-modal">
     <div class="modal">
-      <div class="modal-head"><h3>导入 Clash 分流规则</h3><button class="icon-btn" id="clash-close">&times;</button></div>
+      <div class="modal-head"><h3>导入 Clash 分流规则（支持 GitHub URL）</h3><button class="icon-btn" id="clash-close">&times;</button></div>
       <form id="clash-form" class="form-grid">
+        <label class="field full">
+          <span>GitHub / 远程规则 URL（支持 github.com/blob、raw.githubusercontent.com、jsDelivr，留空则使用本地文件或下方文本）</span>
+          <input type="text" id="clash-url" class="mono" placeholder="https://github.com/Loyalsoldier/clash-rules/blob/release/direct.txt">
+          <div class="chip-bar" id="clash-preset-bar" style="margin-top:6px">
+            <button type="button" class="chip" data-gh-tag="reject" data-gh-act="BLOCK" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/reject.txt">reject (拦截)</button>
+            <button type="button" class="chip" data-gh-tag="direct" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt">direct (大陆域名)</button>
+            <button type="button" class="chip" data-gh-tag="cncidr" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt">cncidr (大陆IP)</button>
+            <button type="button" class="chip" data-gh-tag="proxy" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt">proxy (代理)</button>
+            <button type="button" class="chip" data-gh-tag="gfw" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt">gfw</button>
+            <button type="button" class="chip" data-gh-tag="apple" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/apple.txt">apple</button>
+            <button type="button" class="chip" data-gh-tag="icloud" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/icloud.txt">icloud</button>
+          </div>
+        </label>
         <label class="field">
-          <span>导入模式</span>
+          <span>导入目标</span>
+          <select id="clash-target">
+            <option value="auto">自动识别（rule-provider 编译为 rule_sets）</option>
+            <option value="ruleset">编译为高速规则集（rule_sets）</option>
+            <option value="rules">写入自定义规则列表（rules）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>规则集 Tag（可选）</span>
+          <input type="text" id="clash-tag" class="mono" placeholder="留空自动从 URL 提取">
+        </label>
+        <label class="field">
+          <span>规则列表合并方式</span>
           <select id="clash-mode">
             <option value="append">追加并自动去重</option>
             <option value="replace">替换全部现有规则</option>
           </select>
         </label>
         <label class="field">
-          <span>未知策略组映射</span>
+          <span>默认动作 / 未知策略组映射</span>
           <select id="clash-default-action">
             <option value="PROXY">PROXY（走代理）</option>
             <option value="DIRECT">DIRECT（直连）</option>
             <option value="BLOCK">BLOCK（拦截）</option>
           </select>
         </label>
+        <label class="toggle-inline field full" style="flex-direction:row">
+          <input type="checkbox" id="clash-save-sub" checked>
+          <span>同时保存为可一键更新的规则集订阅（仅 URL + rule_sets 模式生效）</span>
+        </label>
         <label class="field full">
-          <span>选择本地规则文件（.yaml / .yml / .txt / rule-provider）</span>
+          <span>或选择本地规则文件（.yaml / .yml / .txt / .list）</span>
           <input type="file" id="clash-file" accept=".yaml,.yml,.txt,.list,.conf">
         </label>
         <label class="field full">
-          <span>或直接粘贴 Clash rules YAML / 文本（自动识别 DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / IP-CIDR / IP-CIDR6 / DST-PORT / MATCH）</span>
-          <textarea id="clash-text" class="code-editor large" placeholder="rules:&#10;  - DOMAIN-SUFFIX,openai.com,PROXY&#10;  - DOMAIN-SUFFIX,bilibili.com,DIRECT&#10;  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve&#10;  - MATCH,PROXY"></textarea>
+          <span>或直接粘贴 Clash rules / payload YAML 文本</span>
+          <textarea id="clash-text" class="code-editor small" placeholder="rules:&#10;  - DOMAIN-SUFFIX,openai.com,PROXY&#10;  - DOMAIN-SUFFIX,bilibili.com,DIRECT&#10;  - MATCH,PROXY"></textarea>
         </label>
         <div class="modal-foot full">
           <button type="button" class="btn btn-ghost" id="clash-cancel">取消</button>
-          <button type="submit" class="btn btn-primary">解析并导入</button>
+          <button type="submit" class="btn btn-primary" id="clash-submit-btn">解析并导入</button>
         </div>
       </form>
     </div>
