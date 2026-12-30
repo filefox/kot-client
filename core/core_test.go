@@ -400,3 +400,51 @@ func TestKotCFURIRoundTripAndAPI(t *testing.T) {
 		t.Fatalf("unexpected export response: %s (err=%v)", expRec.Body.String(), err)
 	}
 }
+
+func TestActiveNodeSwitch(t *testing.T) {
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	h := srv.routes()
+
+	// Seed 2 endpoints
+	for _, ep := range []EndpointConfig{
+		{Name: "jp-1", ServerAddr: "203.0.113.10:443", PSK: "psk1"},
+		{Name: "hk-1", ServerAddr: "203.0.113.20:443", PSK: "psk2"},
+	} {
+		b, _ := json.Marshal(map[string]any{"endpoint": ep})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/endpoints", bytes.NewReader(b)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("add endpoint failed (%d): %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	// Switch active node to hk-1 -> moves hk-1 to endpoints[0] and sets balancer=fallback
+	sw, _ := json.Marshal(map[string]string{"name": "hk-1"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/control/active-node", bytes.NewReader(sw)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("switch active node failed (%d): %s", rec.Code, rec.Body.String())
+	}
+	kc, _ := srv.KotConfig()
+	if kc.Endpoints[0].Name != "hk-1" || kc.Routing.Balancer != "fallback" || srv.Settings().ActiveNode != "hk-1" {
+		t.Fatalf("unexpected state after pin: ep0=%q balancer=%q active=%q", kc.Endpoints[0].Name, kc.Routing.Balancer, srv.Settings().ActiveNode)
+	}
+
+	// Switch back to auto-balance
+	auto, _ := json.Marshal(map[string]string{"name": ""})
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/control/active-node", bytes.NewReader(auto)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("switch auto failed (%d): %s", rec2.Code, rec2.Body.String())
+	}
+	kc, _ = srv.KotConfig()
+	if kc.Routing.Balancer != "auto" || srv.Settings().ActiveNode != "" {
+		t.Fatalf("unexpected state after auto: balancer=%q active=%q", kc.Routing.Balancer, srv.Settings().ActiveNode)
+	}
+}

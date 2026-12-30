@@ -55,7 +55,20 @@ object KotDaemonController {
             val pb = ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
-            daemonProcess = pb.start()
+            val proc = pb.start()
+            daemonProcess = proc
+            // Drain stdout/stderr continuously so the 64 KB pipe buffer never fills and deadlocks kotctl.
+            Thread({
+                try {
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line -> Log.d(TAG, line) }
+                    }
+                } catch (_: Exception) {
+                }
+            }, "kotctl-log-drain").apply {
+                isDaemon = true
+                start()
+            }
             Log.i(TAG, "Started kotctl daemon on $API_URL")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start kotctl daemon", e)

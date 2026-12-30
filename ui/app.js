@@ -95,6 +95,11 @@
   function applyTheme() {
     const isLight = themeMode === "light" || (themeMode === "auto" && !!mediaLight?.matches);
     document.body.classList.toggle("light", isLight);
+    const meta = $("meta-theme-color");
+    if (meta) meta.setAttribute("content", isLight ? "#f4f6fa" : "#090d16");
+    if (window.KotAndroid?.setLightSystemBars) {
+      try { window.KotAndroid.setLightSystemBars(isLight); } catch {}
+    }
     const icon = themeIcons[themeMode] || "◐";
     const tip = `主题：${themeLabels[themeMode]}（点击切换）`;
     ["theme-icon", "theme-icon-top"].forEach((id) => { if ($(id)) $(id).textContent = icon; });
@@ -266,6 +271,26 @@
     const telMap = {};
     (tel?.endpoints || []).forEach((e) => { telMap[e.name] = e; });
 
+    // Active / selected node state
+    const pinnedNode = cs.active_node || ds.active_node || "";
+    const liveSelected = rt?.selected || "";
+    const effectiveNode = pinnedNode || liveSelected || "";
+    const activePill = $("active-node-pill");
+    if (activePill) {
+      activePill.className = `pill ${pinnedNode ? "ok" : ""}`;
+      activePill.textContent = pinnedNode ? `已锁定：${pinnedNode}` : (liveSelected ? `自动均衡 → ${liveSelected}` : "自动均衡");
+    }
+    const mobSel = $("mobile-node-select");
+    if (mobSel && document.activeElement !== mobSel) {
+      const opts = [`<option value="" ${!pinnedNode ? "selected" : ""}>自动均衡${liveSelected ? " (" + esc(liveSelected) + ")" : ""}</option>`]
+        .concat((endpoints || []).map((ep) => {
+          const lp = latencies?.[ep.name];
+          const suffix = lp?.ok ? ` · ${lp.latency_ms}ms` : "";
+          return `<option value="${esc(ep.name)}" ${pinnedNode === ep.name ? "selected" : ""}>${esc(ep.name)}${suffix}</option>`;
+        }));
+      mobSel.innerHTML = opts.join("");
+    }
+
     // Dashboard Node Cards Grid
     const grid = $("dash-nodes-grid");
     if (!endpoints || !endpoints.length) {
@@ -275,6 +300,8 @@
       grid.innerHTML = endpoints.map((ep, i) => {
         const te = telMap[ep.name];
         const lp = latencies?.[ep.name];
+        const isPinned = pinnedNode && pinnedNode === ep.name;
+        const isEffective = effectiveNode && effectiveNode === ep.name;
         const latencyMs = (te && te.healthy_slots > 0 && te.srtt_ms > 0) ? te.srtt_ms : (lp?.ok ? lp.latency_ms : null);
         const pingPill = latencyMs !== null
           ? `<span class="pill ${latencyClass(latencyMs, true)} mono">${latencyMs}ms</span>`
@@ -283,9 +310,10 @@
         const detailText = te && te.healthy_slots > 0
           ? `丢包 ${(te.loss_pct || 0).toFixed(1)}% · FEC ${te.active_fec_pct || 0}% · ${te.effective_mbps > 0 ? te.effective_mbps.toFixed(1) + " Mbps" : "-"}`
           : (ep.server_ports?.length ? `ports: ${ep.server_ports.join(",")}` : "待连接");
-        return `<div class="node-card">
+        const activeTag = isPinned ? `<span class="pill ok">生效中</span>` : (isEffective ? `<span class="pill ok">优选</span>` : "");
+        return `<div class="node-card ${isPinned || isEffective ? "active" : ""}" data-d-use="${esc(ep.name)}">
           <div class="nc-head">
-            <div><div class="nc-name">${esc(ep.name)}</div>${ds.node_groups?.[ep.name] ? `<span class="group-tag">${esc(ds.node_groups[ep.name])}</span>` : ""}</div>
+            <div><div class="nc-name">${esc(ep.name)} ${activeTag}</div>${ds.node_groups?.[ep.name] ? `<span class="group-tag">${esc(ds.node_groups[ep.name])}</span>` : ""}</div>
             ${pingPill}
           </div>
           <div class="nc-addr mono">${esc(ep.server_addr)}</div>
@@ -294,12 +322,18 @@
             <span class="muted">${esc(detailText)}</span>
           </div>
           <div class="nc-actions">
+            <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-d-use="${esc(ep.name)}">${isPinned ? "当前生效" : "设为生效"}</button>
             <button class="btn btn-secondary btn-sm" data-d-ping="${i}">测速</button>
-            <button class="btn btn-ghost btn-sm" data-d-uri="${i}">复制 URI</button>
+            <button class="btn btn-ghost btn-sm" data-d-uri="${i}">URI</button>
             <button class="btn btn-ghost btn-sm" data-d-edit="${i}">编辑</button>
           </div>
         </div>`;
       }).join("");
+      grid.querySelectorAll(".node-card").forEach((card) => card.onclick = (e) => {
+        if (e.target.closest("button")) return;
+        switchActiveNode(card.dataset.dUse);
+      });
+      grid.querySelectorAll("button[data-d-use]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.dUse));
       grid.querySelectorAll("[data-d-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.dPing)));
       grid.querySelectorAll("[data-d-uri]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.dUri)));
       grid.querySelectorAll("[data-d-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.dEdit)));
@@ -339,13 +373,15 @@
           <option value="udp" ${ep.transport === "udp" ? "selected" : ""}>T2 UDP-H3</option>
           <option value="xhttp" ${ep.transport === "xhttp" ? "selected" : ""}>T3 XHTTP</option>
         </select>`;
+        const isPinned = pinnedNode && pinnedNode === ep.name;
         const pingTxt = lp ? `<span class="pill ${latencyClass(lp.latency_ms, lp.ok)} mono">${lp.ok ? lp.latency_ms + "ms" : "超时"}</span>` : `<span class="pill">未测</span>`;
-        return `<tr>
-          <td><strong>${esc(ep.name)}</strong>${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
+        return `<tr class="${isPinned ? "active-node-row" : ""}">
+          <td><strong>${esc(ep.name)}</strong> ${isPinned ? `<span class="pill ok">生效中</span>` : ""}${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
           <td class="mono">${esc(ep.server_addr)}</td>
           <td>${txSel} ${badges.join(" ")}</td>
           <td>${pingTxt}</td>
           <td><div class="row-actions">
+            <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-use-node="${esc(ep.name)}">${isPinned ? "生效中" : "启用"}</button>
             <button class="btn btn-ghost btn-sm" data-ping="${i}">测速</button>
             <button class="btn btn-ghost btn-sm" data-export="${i}">URI</button>
             <button class="btn btn-secondary btn-sm" data-edit="${i}">编辑</button>
@@ -353,6 +389,7 @@
           </div></td>
         </tr>`;
       }).join("");
+      ntb.querySelectorAll("[data-use-node]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.useNode));
       ntb.querySelectorAll("[data-tx-idx]").forEach((sel) => sel.onchange = async () => {
         try {
           await api("/api/control/transport", { method: "POST", body: { index: Number(sel.dataset.txIdx), transport: sel.value } });
@@ -380,6 +417,19 @@
       }).join("");
     }
   }
+  // Active Node Switching
+  async function switchActiveNode(name) {
+    try {
+      const r = await api("/api/control/active-node", { method: "POST", body: { name: name || "" } });
+      toast(r.active_node ? `已切换生效节点：${r.active_node}` : "已切换为自动均衡模式");
+      await loadConfig();
+      await refreshStatus();
+    } catch (err) { toast(err.message, "err"); }
+  }
+  $("mobile-node-select").onchange = (e) => switchActiveNode(e.target.value);
+  $("btn-dash-auto-node").onclick = () => switchActiveNode("");
+  $("btn-nodes-auto-node").onclick = () => switchActiveNode("");
+
   $("node-search").oninput = renderStatus;
 
   // Controls

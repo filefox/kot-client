@@ -13,7 +13,9 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.URL
 
 /**
  * Zero-root Android VpnService that captures device IP traffic into a TUN interface,
@@ -60,7 +62,9 @@ class KotVpnService : VpnService() {
                 .setSession("kot")
                 .setMtu(mtu)
                 .addAddress("198.18.0.1", 30)
-                .addDnsServer("198.18.0.2")
+                // Use real reachable DNS servers routed through TUN -> kot (198.18.0.2 has no listener and black-holes DNS).
+                .addDnsServer("223.5.5.5")
+                .addDnsServer("8.8.8.8")
                 .addDisallowedApplication(packageName)
 
             if (bypassLan) {
@@ -137,8 +141,24 @@ class KotVpnService : VpnService() {
 
     private fun stopVpn() {
         isRunning = false
-        runCatching { tunPfd?.close() }
+        val pfdToClose = tunPfd
         tunPfd = null
+        // Ask kotctl to detach gVisor first, then close the TUN fd so gVisor does not spin on EBADF.
+        Thread({
+            runCatching {
+                val conn = (URL("${KotDaemonController.API_URL}/api/tun/detach").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 500
+                    readTimeout = 500
+                }
+                conn.responseCode
+                conn.disconnect()
+            }
+            runCatching { pfdToClose?.close() }
+        }, "kot-vpn-detach").apply {
+            isDaemon = true
+            start()
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 

@@ -516,6 +516,7 @@ type AppSettings struct {
 	AllowLAN            bool               `json:"allow_lan"`
 	DelayTestURL        string             `json:"delay_test_url"`
 	NodeGroups          map[string]string  `json:"node_groups,omitempty"`
+	ActiveNode          string             `json:"active_node,omitempty"`
 	RuleSubscriptions   []RuleSubscription `json:"rule_subscriptions,omitempty"`
 	AndroidProxyMode    string             `json:"android_proxy_mode"` // vpn | proxy
 	AndroidUseRoot      bool               `json:"android_use_root"`

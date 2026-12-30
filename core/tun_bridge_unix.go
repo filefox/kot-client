@@ -70,15 +70,27 @@ func NewTunBridge(sockPath string, mtu int, mixedListen string, logs *LogBuffer)
 
 func (b *TunBridge) UpdateMixedListen(mixedListen string) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	addr := strings.TrimSpace(mixedListen)
 	if addr == "" {
 		addr = DefaultMixedListen
 	}
 	if strings.HasPrefix(addr, "0.0.0.0:") {
 		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	} else if strings.HasPrefix(addr, "[::]:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "[::]:")
 	}
 	b.socksURL = "socks5://" + addr
+	active := b.active != nil
+	socksURL := b.socksURL
+	b.mu.Unlock()
+	if active {
+		if u, err := url.Parse(socksURL); err == nil {
+			if p, perr := proxy.Parse(u); perr == nil {
+				tunnel.T().SetProxy(p)
+				b.logs.Add("tun", "TUN bridge upstream updated to "+socksURL)
+			}
+		}
+	}
 }
 
 func (b *TunBridge) Active() bool {
@@ -221,8 +233,9 @@ func (b *TunBridge) Detach() {
 	if act == nil {
 		return
 	}
-	act.stack.Close()
+	// Close the TUN link device first so blocked gVisor reads unblock immediately.
 	act.dev.Close()
+	act.stack.Close()
 	act.stack.Wait()
 	b.logs.Add("tun", "TUN gVisor bridge detached")
 }

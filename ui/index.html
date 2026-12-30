@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="google" content="notranslate">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" id="meta-theme-color" content="#090d16">
   <title>kot</title>
   <link rel="icon" href="favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="128x128" href="favicon.png">
@@ -104,6 +105,12 @@
           </div>
           <div class="mobile-hero-meta" id="mobile-hero-meta">kot v3.0.0 · 待机</div>
           <div class="mobile-hero-speed mono" id="mobile-hero-speed">↓ 0 B/s &nbsp;·&nbsp; ↑ 0 B/s</div>
+          <div class="mobile-node-picker">
+            <span class="strip-label">生效节点</span>
+            <select id="mobile-node-select" class="mobile-node-select">
+              <option value="">自动均衡 (auto)</option>
+            </select>
+          </div>
         </div>
 
         <!-- Desktop Connection Hero + Live Throughput Sparkline -->
@@ -182,8 +189,9 @@
         <!-- Active Node Cards Grid -->
         <div class="card">
           <div class="card-head">
-            <h3>节点实时状态</h3>
+            <h3>节点实时状态 <span class="pill" id="active-node-pill">自动均衡</span></h3>
             <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" id="btn-dash-auto-node" title="恢复多节点信道感知自动均衡">自动均衡</button>
               <button class="btn btn-secondary btn-sm" id="btn-dash-ping-all">并发测速</button>
               <button class="btn btn-secondary btn-sm" id="btn-dash-import-uri">导入 kot://</button>
               <button class="btn btn-primary btn-sm" id="btn-dash-add-node">+ 添加节点</button>
@@ -206,6 +214,7 @@
             <div id="group-filter-bar" class="chip-bar"></div>
           </div>
           <div class="toolbar-right">
+            <button class="btn btn-ghost btn-sm" id="btn-nodes-auto-node">自动均衡</button>
             <button class="btn btn-secondary btn-sm" id="btn-nodes-ping-all">并发测速</button>
             <button class="btn btn-secondary btn-sm" id="btn-import-uri">导入 kot://</button>
             <button class="btn btn-primary btn-sm" id="btn-add-node">+ 新增节点</button>
@@ -615,7 +624,7 @@
                   </div>
                 </div>
                 <div class="table-wrap" style="margin-top:8px">
-                  <table class="table">
+                  <table class="table" style="min-width:0">
                     <thead><tr><th>泛域名</th><th>密钥</th><th>回源端口</th><th>优选 IP 覆写</th><th style="text-align:right">操作</th></tr></thead>
                     <tbody id="cf-domains-body"><tr><td colspan="5" class="empty-cell">暂无列表项（可仅填上方主泛域名）</td></tr></tbody>
                   </table>

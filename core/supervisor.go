@@ -106,14 +106,18 @@ type Supervisor struct {
 	opMu       sync.Mutex
 	state      string
 	lastErr    string
-	cmd        *exec.Cmd
-	doneCh     chan struct{}
-	pid        int
-	binPath    string
-	isLegacy   bool
-	asRoot     bool
-	version    string
-	versionTag string
+	cmd            *exec.Cmd
+	doneCh         chan struct{}
+	pid            int
+	binPath        string
+	isLegacy       bool
+	asRoot         bool
+	version        string
+	versionTag     string
+	desiredRunning bool
+	crashCount     int
+	lastSettings   AppSettings
+	startedAt      time.Time
 
 	verCacheMu sync.Mutex
 	verPath    string
@@ -384,6 +388,9 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	s.doneCh = done
 	s.pid = cmd.Process.Pid
 	s.state = StateRunning
+	s.desiredRunning = true
+	s.lastSettings = settings
+	s.startedAt = time.Now()
 	s.mu.Unlock()
 
 	modeDesc := "unprivileged"
@@ -395,8 +402,13 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	go func(c *exec.Cmd, ch chan struct{}) {
 		defer close(ch)
 		err := c.Wait()
+		var shouldRestart bool
+		var restartDelay time.Duration
+		var restartSettings AppSettings
+		var attempt int
 		s.mu.Lock()
 		if s.cmd == c {
+			uptime := time.Since(s.startedAt)
 			s.cmd = nil
 			s.doneCh = nil
 			s.pid = 0
@@ -404,12 +416,45 @@ func (s *Supervisor) Start(settings AppSettings) error {
 				s.state = StateError
 				s.lastErr = err.Error()
 				s.logs.Add("kot", "exited with error: "+err.Error())
-			} else {
+			} else if s.state != StateStopped {
 				s.state = StateStopped
+				s.logs.Add("kot", "exited unexpectedly")
+			} else {
 				s.logs.Add("kot", "stopped")
+			}
+			// Auto-restart watchdog for unexpected exits (e.g. Android OOM / transient crash).
+			if s.desiredRunning {
+				if uptime > 30*time.Second {
+					s.crashCount = 0
+				}
+				if s.crashCount < 5 {
+					s.crashCount++
+					attempt = s.crashCount
+					restartDelay = time.Duration(1<<uint(attempt-1)) * time.Second
+					if restartDelay > 15*time.Second {
+						restartDelay = 15 * time.Second
+					}
+					restartSettings = s.lastSettings
+					shouldRestart = true
+				} else {
+					s.desiredRunning = false
+					s.logs.Add("kotctl", "kot exited repeatedly (5x); auto-restart paused")
+				}
 			}
 		}
 		s.mu.Unlock()
+		if shouldRestart {
+			s.logs.Add("kotctl", fmt.Sprintf("restarting kot in %s (attempt %d/5)...", restartDelay, attempt))
+			time.Sleep(restartDelay)
+			s.mu.RLock()
+			stillDesired := s.desiredRunning && s.cmd == nil
+			s.mu.RUnlock()
+			if stillDesired {
+				if rerr := s.Start(restartSettings); rerr != nil {
+					s.logs.Add("kotctl", "auto-restart failed: "+rerr.Error())
+				}
+			}
+		}
 	}(cmd, done)
 
 	select {
@@ -449,6 +494,8 @@ func (s *Supervisor) Stop() error {
 	s.mu.Lock()
 	c := s.cmd
 	done := s.doneCh
+	s.desiredRunning = false
+	s.crashCount = 0
 	s.state = StateStopped
 	s.cmd = nil
 	s.doneCh = nil

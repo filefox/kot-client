@@ -127,6 +127,8 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/control/mode", s.handleMode)
 	mux.HandleFunc("/api/control/sysproxy", s.handleSysProxy)
 	mux.HandleFunc("/api/control/transport", s.handleTransport)
+	mux.HandleFunc("/api/control/active-node", s.handleActiveNode)
+	mux.HandleFunc("/api/tun/detach", s.handleTunDetach)
 
 	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/config", s.handleConfig)
@@ -252,6 +254,7 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			"cf_preferred_count": len(kc.XHTTP.CFDynamic.PreferredIPs),
 			"cf_origin_port":     kc.XHTTP.CFDynamic.OriginPort,
 			"cf_auto_select":     kc.XHTTP.CFDynamic.AutoSelectIP == nil || *kc.XHTTP.CFDynamic.AutoSelectIP,
+			"active_node":        ds.ActiveNode,
 		},
 		"endpoints": kc.Endpoints,
 		"latencies": lats,
@@ -539,6 +542,82 @@ func (s *ControlServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *ControlServer) handleTunDetach(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.tunBridge != nil {
+		s.tunBridge.Detach()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleActiveNode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	target := strings.TrimSpace(body.Name)
+	kc, _ := s.KotConfig()
+	ds := s.Settings()
+
+	if target == "" {
+		ds.ActiveNode = ""
+		kc.Routing.Balancer = "auto"
+	} else {
+		foundIdx := -1
+		for i, ep := range kc.Endpoints {
+			if strings.EqualFold(ep.Name, target) {
+				foundIdx = i
+				break
+			}
+		}
+		if foundIdx < 0 {
+			writeErr(w, http.StatusNotFound, fmt.Sprintf("未找到节点 %q", target))
+			return
+		}
+		selected := kc.Endpoints[foundIdx]
+		if foundIdx > 0 {
+			reordered := make([]EndpointConfig, 0, len(kc.Endpoints))
+			reordered = append(reordered, selected)
+			reordered = append(reordered, kc.Endpoints[:foundIdx]...)
+			reordered = append(reordered, kc.Endpoints[foundIdx+1:]...)
+			kc.Endpoints = reordered
+		}
+		// Force fallback balancer so endpoints[0] is strictly preferred while keeping failover intact.
+		kc.Routing.Balancer = "fallback"
+		ds.ActiveNode = selected.Name
+	}
+
+	if err := SaveAppSettings(s.dataDir, ds); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.settings = ds
+	s.mu.Unlock()
+
+	running := s.sup.Status(ds.KotBinaryPath).State == StateRunning
+	if _, err := s.saveAndMaybeReload(kc, running && len(kc.Endpoints) > 0); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"active_node": ds.ActiveNode,
+		"balancer":    kc.Routing.Balancer,
+		"endpoints":   kc.Endpoints,
+	})
+}
+
 func (s *ControlServer) handleEndpoints(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -601,6 +680,9 @@ func (s *ControlServer) handleEndpointItem(w http.ResponseWriter, r *http.Reques
 		ds := s.Settings()
 		if oldName != body.Endpoint.Name {
 			delete(ds.NodeGroups, oldName)
+			if strings.EqualFold(ds.ActiveNode, oldName) {
+				ds.ActiveNode = body.Endpoint.Name
+			}
 		}
 		if strings.TrimSpace(body.Group) != "" {
 			ds.NodeGroups[body.Endpoint.Name] = strings.TrimSpace(body.Group)
@@ -615,11 +697,15 @@ func (s *ControlServer) handleEndpointItem(w http.ResponseWriter, r *http.Reques
 	case http.MethodDelete:
 		removed := kc.Endpoints[idx].Name
 		kc.Endpoints = append(kc.Endpoints[:idx], kc.Endpoints[idx+1:]...)
+		ds := s.Settings()
+		if strings.EqualFold(ds.ActiveNode, removed) {
+			ds.ActiveNode = ""
+			kc.Routing.Balancer = "auto"
+		}
 		if _, err := s.saveAndMaybeReload(kc, running && len(kc.Endpoints) > 0); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		ds := s.Settings()
 		delete(ds.NodeGroups, removed)
 		_ = SaveAppSettings(s.dataDir, ds)
 		s.mu.Lock()
