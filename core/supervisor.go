@@ -299,6 +299,55 @@ func (s *Supervisor) pidFilePath() string {
 	return filepath.Join(s.dataDir, "kot.pid")
 }
 
+func (s *Supervisor) runtimeConfigPath() string {
+	return filepath.Join(s.dataDir, "client.runtime.yaml")
+}
+
+// selectRuntimeEndpoints filters endpoints to enabled servers only, and in
+// SingleActiveMode (default on Android & iOS) keeps only the single active server
+// so kot opens 1 pool instead of N pools (dramatically lower CPU, RAM & battery).
+func selectRuntimeEndpoints(cfg KotConfig, settings AppSettings) ([]EndpointConfig, bool) {
+	enabled := make([]EndpointConfig, 0, len(cfg.Endpoints))
+	for _, ep := range cfg.Endpoints {
+		if settings.IsNodeEnabled(ep.Name) {
+			enabled = append(enabled, ep)
+		}
+	}
+	if len(enabled) == 0 {
+		return nil, settings.IsSingleActiveMode()
+	}
+	if settings.IsSingleActiveMode() {
+		if settings.ActiveNode != "" {
+			for _, ep := range enabled {
+				if strings.EqualFold(ep.Name, settings.ActiveNode) {
+					return []EndpointConfig{ep}, true
+				}
+			}
+		}
+		return []EndpointConfig{enabled[0]}, true
+	}
+	return enabled, false
+}
+
+// prepareRuntimeConfig writes client.runtime.yaml containing only the enabled
+// (or single active on mobile) endpoints while leaving client.yaml intact.
+func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings) (string, int, error) {
+	selected, single := selectRuntimeEndpoints(cfg, settings)
+	if len(selected) == 0 {
+		return "", 0, errors.New("没有启用的节点，请先在「节点」页启用至少一个节点")
+	}
+	rt := cfg
+	rt.Endpoints = selected
+	if single {
+		rt.Routing.Balancer = "fallback"
+	}
+	rtPath := s.runtimeConfigPath()
+	if _, err := SaveKotConfig(rtPath, rt); err != nil {
+		return "", 0, fmt.Errorf("写入运行时配置失败: %w", err)
+	}
+	return rtPath, len(selected), nil
+}
+
 // cleanupStaleProcess terminates any orphaned kot / libkot.so instance recorded in
 // kot.pid so a fresh Start never fails with "bind: address already in use" on :7890.
 func (s *Supervisor) cleanupStaleProcess() {
@@ -383,6 +432,14 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		s.mu.Unlock()
 		return err
 	}
+	rtPath, activeCnt, err := s.prepareRuntimeConfig(cfg, settings)
+	if err != nil {
+		s.mu.Lock()
+		s.state = StateError
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
 
 	ver, tag := s.probeVersion(bin)
 	useRoot := runtime.GOOS == "android" && settings.AndroidUseRoot && !IsPrivileged() &&
@@ -396,7 +453,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	}
 	coreArgs := []string{
 		"client",
-		"-c", settings.KotConfigPath,
+		"-c", rtPath,
 		fmt.Sprintf("--auto-firewall=%v", autoFW),
 		"--firewall-backend", fwBack,
 		"--stats-interval", "30s",
@@ -454,7 +511,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	if effectivePriv {
 		modeDesc = "privileged"
 	}
-	s.logs.Add("kot", fmt.Sprintf("started %s %s (%s, auto_fw=%v, PID=%d)", filepath.Base(bin), tag, modeDesc, autoFW, cmd.Process.Pid))
+	s.logs.Add("kot", fmt.Sprintf("started %s %s (%s, endpoints=%d/%d, auto_fw=%v, PID=%d)", filepath.Base(bin), tag, modeDesc, activeCnt, len(cfg.Endpoints), autoFW, cmd.Process.Pid))
 
 	go func(c *exec.Cmd, ch chan struct{}) {
 		defer close(ch)
@@ -536,6 +593,12 @@ func (s *Supervisor) HotReload(settings AppSettings) error {
 	s.mu.RUnlock()
 	if st != StateRunning || cmd == nil || cmd.Process == nil {
 		return nil
+	}
+	cfg, _, exists, err := LoadKotConfig(settings.KotConfigPath)
+	if err == nil && exists {
+		if _, _, rerr := s.prepareRuntimeConfig(cfg, settings); rerr != nil {
+			return rerr
+		}
 	}
 	// On Unix/non-root, SIGHUP triggers kot v3.0.0 zero-downtime hot reload!
 	if !asRoot && SignalReload(cmd.Process) {

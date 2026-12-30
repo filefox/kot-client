@@ -103,6 +103,11 @@ class MainActivity : TauriActivity() {
         fun isVpnRunning(): Boolean = KotVpnService.isRunning
 
         @JavascriptInterface
+        fun updateVpnSpeed(text: String) {
+            KotVpnService.updateSpeedNotification(text)
+        }
+
+        @JavascriptInterface
         fun getApiUrl(): String = KotDaemonController.API_URL
     }
 }

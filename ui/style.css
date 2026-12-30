@@ -361,10 +361,28 @@ body.light .log-line.stats { color: #0369a1; }
 .toast.ok { border-left: 3px solid var(--success); }
 .toast.err { border-left: 3px solid var(--danger); }
 
+.nodes-mobile-list { display: none; flex-direction: column; gap: 9px; min-width: 0; max-width: 100%; }
+.nm-card {
+  background: var(--bg-card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 11px 12px;
+  display: flex; flex-direction: column; gap: 7px;
+  box-shadow: var(--shadow); min-width: 0; max-width: 100%;
+}
+.nm-card.active { border-color: var(--success); background: rgba(16, 185, 129, 0.07); }
+.nm-card.disabled { opacity: 0.56; }
+.nm-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.nm-title { flex: 1; min-width: 0; font-weight: 700; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm-addr { font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nm-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nm-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.nm-actions .inline-tx-select { flex: 1 1 92px; max-width: 126px; min-width: 0; }
+.nodes-table td, .nodes-table th { padding: 8px 8px; }
+.table tr.disabled-node-row { opacity: 0.55; }
+
 .mobile-hero { display: none; }
 .android-only { display: none; }
 body.platform-android .android-only { display: flex; }
-body.platform-android .desktop-only { display: none !important; }
+body.platform-android .desktop-only, body.platform-ios .desktop-only { display: none !important; }
 
 /* Responsive */
 @media (max-width: 1020px) {
@@ -390,9 +408,13 @@ body.platform-android .desktop-only { display: none !important; }
     border-right: 0; border-top: 1px solid var(--border); z-index: 40;
     background: var(--bg-elev);
   }
-  body.platform-android .app-shell { padding-bottom: 68px; }
-  body.platform-android .sidebar { padding-bottom: 6px; }
-  body.platform-android .main { padding-top: 12px; }
+  body.platform-android .app-shell, body.platform-ios .app-shell { padding-bottom: 68px; }
+  body.platform-android .sidebar, body.platform-ios .sidebar { padding-bottom: 6px; }
+  body.platform-android .main, body.platform-ios .main { padding-top: 12px; }
+  .nodes-table-desktop { display: none; }
+  .nodes-mobile-list { display: flex; }
+  .toolbar { gap: 8px; }
+  .toolbar-left, .toolbar-right { width: 100%; }
   .brand, .sidebar-footer { display: none; }
   .nav { flex-direction: row; justify-content: space-around; gap: 2px; width: 100%; }
   .nav-item { flex-direction: column; gap: 2px; padding: 6px 6px; font-size: 10.5px; flex: 1; align-items: center; }

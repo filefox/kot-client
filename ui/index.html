@@ -214,22 +214,24 @@
             <div id="group-filter-bar" class="chip-bar"></div>
           </div>
           <div class="toolbar-right">
+            <span class="pill mono" id="nodes-load-pill">连接 0/0</span>
             <button class="btn btn-ghost btn-sm" id="btn-nodes-auto-node">自动均衡</button>
-            <button class="btn btn-secondary btn-sm" id="btn-nodes-ping-all">并发测速</button>
-            <button class="btn btn-secondary btn-sm" id="btn-import-uri">导入 kot://</button>
-            <button class="btn btn-primary btn-sm" id="btn-add-node">+ 新增节点</button>
+            <button class="btn btn-secondary btn-sm" id="btn-nodes-ping-all">测速</button>
+            <button class="btn btn-secondary btn-sm" id="btn-import-uri">导入</button>
+            <button class="btn btn-primary btn-sm" id="btn-add-node">+ 新增</button>
           </div>
         </div>
-        <div class="card">
+        <div class="card nodes-table-desktop">
           <div class="table-wrap">
-            <table class="table">
+            <table class="table nodes-table">
               <thead>
                 <tr>
+                  <th style="width:44px">启用</th>
                   <th>节点 / 分组</th>
                   <th>服务器地址</th>
-                  <th>代理方式 / 标签</th>
-                  <th>延迟</th>
-                  <th style="text-align:right">操作</th>
+                  <th>代理方式</th>
+                  <th style="width:74px">延迟</th>
+                  <th style="text-align:right;width:236px">操作</th>
                 </tr>
               </thead>
               <tbody id="nodes-list-body"></tbody>
@@ -237,6 +239,7 @@
           </div>
           <div class="card-foot mono muted" id="nodes-cfg-path"></div>
         </div>
+        <div id="nodes-mobile-list" class="nodes-mobile-list"></div>
       </section>
 
       <!-- TAB: ROUTING -->
@@ -395,6 +398,10 @@
               <label class="field">
                 <span>启动时自动开启内核</span>
                 <label class="toggle-inline"><input type="checkbox" id="set-autostart-core"><span>启用自动连接</span></label>
+              </label>
+              <label class="field">
+                <span>单节点省电低负载模式</span>
+                <label class="toggle-inline"><input type="checkbox" id="set-single-active"><span>仅连接当前生效节点（安卓/iOS 默认开启）</span></label>
               </label>
               <label class="field desktop-only">
                 <span>桌面 TUN 虚拟网卡</span>

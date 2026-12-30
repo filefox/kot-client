@@ -448,3 +448,60 @@ func TestActiveNodeSwitch(t *testing.T) {
 		t.Fatalf("unexpected state after auto: balancer=%q active=%q", kc.Routing.Balancer, srv.Settings().ActiveNode)
 	}
 }
+
+func TestSingleActiveRuntimeConfigAndToggle(t *testing.T) {
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	h := srv.routes()
+
+	for _, ep := range []EndpointConfig{
+		{Name: "n1", ServerAddr: "203.0.113.1:443", PSK: "p1"},
+		{Name: "n2", ServerAddr: "203.0.113.2:443", PSK: "p2"},
+		{Name: "n3", ServerAddr: "203.0.113.3:443", PSK: "p3"},
+	} {
+		b, _ := json.Marshal(map[string]any{"endpoint": ep})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/endpoints", bytes.NewReader(b)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("add endpoint failed: %s", rec.Body.String())
+		}
+	}
+
+	// SingleActiveMode=true selects ONLY 1 endpoint even when 3 are enabled.
+	single := true
+	ds := srv.Settings()
+	ds.SingleActiveMode = &single
+	ds.ActiveNode = "n2"
+	kc, _ := srv.KotConfig()
+	selected, isSingle := selectRuntimeEndpoints(kc, ds)
+	if !isSingle || len(selected) != 1 || selected[0].Name != "n2" {
+		t.Fatalf("expected only n2 in single-active mode, got %+v (single=%v)", selected, isSingle)
+	}
+
+	// Disable n2 via POST /api/endpoints/toggle -> should clear ActiveNode and skip n2.
+	tb, _ := json.Marshal(map[string]any{"name": "n2", "enabled": false})
+	tRec := httptest.NewRecorder()
+	h.ServeHTTP(tRec, httptest.NewRequest(http.MethodPost, "/api/endpoints/toggle", bytes.NewReader(tb)))
+	if tRec.Code != http.StatusOK {
+		t.Fatalf("toggle failed (%d): %s", tRec.Code, tRec.Body.String())
+	}
+	ds = srv.Settings()
+	ds.SingleActiveMode = &single
+	selected, _ = selectRuntimeEndpoints(kc, ds)
+	if len(selected) != 1 || selected[0].Name != "n1" {
+		t.Fatalf("expected fallback to n1 after disabling n2, got %+v", selected)
+	}
+
+	// Multi-node mode with n2 disabled returns only enabled nodes (n1, n3).
+	multi := false
+	ds.SingleActiveMode = &multi
+	selected, isSingle = selectRuntimeEndpoints(kc, ds)
+	if isSingle || len(selected) != 2 || selected[0].Name != "n1" || selected[1].Name != "n3" {
+		t.Fatalf("expected [n1 n3] when n2 disabled, got %+v", selected)
+	}
+}

@@ -93,13 +93,20 @@ fn android_vpn_stop() -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn update_tray_speed(_app: tauri::AppHandle, _rx_bps: f64, _tx_bps: f64, _running: bool) {
+    #[cfg(desktop)]
+    tray::update_speed(&_app, _rx_bps, _tx_bps, _running);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_runtime_info,
             android_vpn_start,
-            android_vpn_stop
+            android_vpn_stop,
+            update_tray_speed
         ]);
 
     #[cfg(desktop)]
@@ -111,6 +118,7 @@ pub fn run() {
             app.manage(DaemonState {
                 child: Mutex::new(child),
             });
+            app.manage(tray::TrayState::default());
             let _ = tray::setup_tray(app.handle());
             Ok(())
         })

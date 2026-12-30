@@ -79,15 +79,19 @@ func (b *TunBridge) UpdateMixedListen(mixedListen string) {
 	} else if strings.HasPrefix(addr, "[::]:") {
 		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "[::]:")
 	}
-	b.socksURL = "socks5://" + addr
+	newURL := "socks5://" + addr
+	if newURL == b.socksURL {
+		b.mu.Unlock()
+		return
+	}
+	b.socksURL = newURL
 	active := b.active != nil
-	socksURL := b.socksURL
 	b.mu.Unlock()
 	if active {
-		if u, err := url.Parse(socksURL); err == nil {
+		if u, err := url.Parse(newURL); err == nil {
 			if p, perr := proxy.Parse(u); perr == nil {
 				tunnel.T().SetProxy(p)
-				b.logs.Add("tun", "TUN bridge upstream updated to "+socksURL)
+				b.logs.Add("tun", "TUN bridge upstream updated to "+newURL)
 			}
 		}
 	}

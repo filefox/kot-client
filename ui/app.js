@@ -29,8 +29,17 @@
   let cfDomains = [];
   let activeGroupFilter = "ALL";
   let logEntries = [];
+  let logPending = [];
+  let logFlushTimer = null;
   let logSource = null;
   let logPaused = false;
+  let isMobile = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+  let lastDashSig = "";
+  let lastNodesSig = "";
+  let lastMobNodesSig = "";
+  let lastGroupsSig = "";
+  let lastMobSelSig = "";
+  let lastScoresSig = "";
 
   // Live speed sparkline history (30 samples)
   const MAX_PTS = 30;
@@ -160,7 +169,8 @@
   });
 
   // Live Sparkline Chart
-  function updateSpeedChart(txBytes, rxBytes) {
+  let lastTrayLabel = "";
+  function updateSpeedChart(txBytes, rxBytes, running = false) {
     const now = Date.now();
     let rxBps = 0, txBps = 0;
     if (lastBytesSample && now > lastBytesSample.ts) {
@@ -172,9 +182,19 @@
     rxHist.push(rxBps); rxHist.shift();
     txHist.push(txBps); txHist.shift();
 
+    const speedLabel = `↓ ${fmtSpeed(rxBps)} · ↑ ${fmtSpeed(txBps)}`;
+    if (speedLabel !== lastTrayLabel || !running) {
+      lastTrayLabel = running ? speedLabel : "stopped";
+      if (!isMobile) tauriInvoke("update_tray_speed", { rxBps, txBps, running });
+      if (window.KotAndroid?.updateVpnSpeed && running) {
+        try { window.KotAndroid.updateVpnSpeed(speedLabel); } catch {}
+      }
+    }
+
+    if (!$("tab-dashboard").classList.contains("active")) return;
     $("spd-rx").textContent = fmtSpeed(rxBps);
     $("spd-tx").textContent = fmtSpeed(txBps);
-    $("mobile-hero-speed").textContent = `↓ ${fmtSpeed(rxBps)} · ↑ ${fmtSpeed(txBps)}`;
+    $("mobile-hero-speed").textContent = speedLabel;
 
     const maxV = Math.max(1024, ...rxHist, ...txHist) * 1.15;
     const W = 600, H = 92;
@@ -231,7 +251,7 @@
     document.querySelectorAll("#tx-switch button").forEach((b) => b.classList.toggle("active", b.dataset.tx === cs.transport));
     $("top-sysproxy").checked = !!cs.sysproxy;
 
-    updateSpeedChart(tel?.tx_bytes || 0, tel?.rx_bytes || 0);
+    updateSpeedChart(tel?.tx_bytes || 0, tel?.rx_bytes || 0, running);
     $("kpi-core-meta").textContent = core.pid ? `PID ${core.pid}${core.running_as_root ? " · Root" : ""}` : (core.error || "未启动");
     $("kpi-transport").textContent = activeTx;
     const firstEp = tel?.endpoints?.[0];
@@ -275,147 +295,259 @@
     const pinnedNode = cs.active_node || ds.active_node || "";
     const liveSelected = rt?.selected || "";
     const effectiveNode = pinnedNode || liveSelected || "";
+    const totalNodes = cs.total_node_count ?? (endpoints || []).length;
+    const connectedNodes = cs.connected_node_count ?? 0;
+    const enabledNodes = cs.enabled_node_count ?? totalNodes;
+    const singleMode = !!cs.single_active_mode;
+    const loadPill = $("nodes-load-pill");
+    if (loadPill) {
+      loadPill.className = `pill mono ${singleMode ? "ok" : ""}`;
+      loadPill.textContent = singleMode ? `低负载 ${connectedNodes}/${totalNodes}` : `启用 ${enabledNodes}/${totalNodes}`;
+    }
     const activePill = $("active-node-pill");
     if (activePill) {
       activePill.className = `pill ${pinnedNode ? "ok" : ""}`;
-      activePill.textContent = pinnedNode ? `已锁定：${pinnedNode}` : (liveSelected ? `自动均衡 → ${liveSelected}` : "自动均衡");
+      activePill.textContent = pinnedNode
+        ? `已锁定：${pinnedNode}`
+        : (singleMode ? `省电单节点 (${connectedNodes}/${totalNodes})` : (liveSelected ? `自动均衡 → ${liveSelected}` : "自动均衡"));
     }
     const mobSel = $("mobile-node-select");
     if (mobSel && document.activeElement !== mobSel) {
-      const opts = [`<option value="" ${!pinnedNode ? "selected" : ""}>自动均衡${liveSelected ? " (" + esc(liveSelected) + ")" : ""}</option>`]
-        .concat((endpoints || []).map((ep) => {
-          const lp = latencies?.[ep.name];
-          const suffix = lp?.ok ? ` · ${lp.latency_ms}ms` : "";
-          return `<option value="${esc(ep.name)}" ${pinnedNode === ep.name ? "selected" : ""}>${esc(ep.name)}${suffix}</option>`;
-        }));
-      mobSel.innerHTML = opts.join("");
+      const mobSelSig = JSON.stringify([pinnedNode, liveSelected, (endpoints || []).map((e) => [e.name, ds.disabled_nodes?.[e.name] ? 0 : 1, latencies?.[e.name]?.latency_ms || 0, latencies?.[e.name]?.ok ? 1 : 0])]);
+      if (mobSelSig !== lastMobSelSig) {
+        lastMobSelSig = mobSelSig;
+        const opts = [`<option value="" ${!pinnedNode ? "selected" : ""}>${singleMode ? "默认首选" : "自动均衡"}${liveSelected ? " (" + esc(liveSelected) + ")" : ""}</option>`]
+          .concat((endpoints || []).map((ep) => {
+            const lp = latencies?.[ep.name];
+            const dis = !!ds.disabled_nodes?.[ep.name];
+            const suffix = lp?.ok ? ` · ${lp.latency_ms}ms` : (dis ? " · 已禁用" : "");
+            return `<option value="${esc(ep.name)}" ${pinnedNode === ep.name ? "selected" : ""}>${esc(ep.name)}${suffix}</option>`;
+          }));
+        mobSel.innerHTML = opts.join("");
+      }
     }
 
-    // Dashboard Node Cards Grid
+    // Dashboard Node Cards Grid (dirty-checked to eliminate mobile DOM thrashing)
     const grid = $("dash-nodes-grid");
-    if (!endpoints || !endpoints.length) {
-      grid.innerHTML = `<div class="empty-state"><p>暂无可用节点</p><button class="btn btn-primary btn-sm" id="btn-empty-add-dyn">立即添加或导入 kot://</button></div>`;
-      $("btn-empty-add-dyn").onclick = () => openNodeModal(-1);
-    } else {
-      grid.innerHTML = endpoints.map((ep, i) => {
+    const dashSig = JSON.stringify([
+      pinnedNode, effectiveNode, cs.transport,
+      (endpoints || []).map((ep) => {
         const te = telMap[ep.name];
         const lp = latencies?.[ep.name];
-        const isPinned = pinnedNode && pinnedNode === ep.name;
-        const isEffective = effectiveNode && effectiveNode === ep.name;
-        const latencyMs = (te && te.healthy_slots > 0 && te.srtt_ms > 0) ? te.srtt_ms : (lp?.ok ? lp.latency_ms : null);
-        const pingPill = latencyMs !== null
-          ? `<span class="pill ${latencyClass(latencyMs, true)} mono">${latencyMs}ms</span>`
-          : (lp ? `<span class="pill err">超时</span>` : `<span class="pill">未测</span>`);
-        const txText = te?.transport ? `${te.transport}${te.active_port ? " :" + te.active_port : ""}` : (ep.transport || cs.transport || "auto");
-        const detailText = te && te.healthy_slots > 0
-          ? `丢包 ${(te.loss_pct || 0).toFixed(1)}% · FEC ${te.active_fec_pct || 0}% · ${te.effective_mbps > 0 ? te.effective_mbps.toFixed(1) + " Mbps" : "-"}`
-          : (ep.server_ports?.length ? `ports: ${ep.server_ports.join(",")}` : "待连接");
-        const activeTag = isPinned ? `<span class="pill ok">生效中</span>` : (isEffective ? `<span class="pill ok">优选</span>` : "");
-        return `<div class="node-card ${isPinned || isEffective ? "active" : ""}" data-d-use="${esc(ep.name)}">
-          <div class="nc-head">
-            <div><div class="nc-name">${esc(ep.name)} ${activeTag}</div>${ds.node_groups?.[ep.name] ? `<span class="group-tag">${esc(ds.node_groups[ep.name])}</span>` : ""}</div>
-            ${pingPill}
-          </div>
-          <div class="nc-addr mono">${esc(ep.server_addr)}</div>
-          <div class="nc-meta mono">
-            <span class="badge-mini">${esc(txText)}</span>
-            <span class="muted">${esc(detailText)}</span>
-          </div>
-          <div class="nc-actions">
-            <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-d-use="${esc(ep.name)}">${isPinned ? "当前生效" : "设为生效"}</button>
-            <button class="btn btn-secondary btn-sm" data-d-ping="${i}">测速</button>
-            <button class="btn btn-ghost btn-sm" data-d-uri="${i}">URI</button>
-            <button class="btn btn-ghost btn-sm" data-d-edit="${i}">编辑</button>
-          </div>
-        </div>`;
-      }).join("");
-      grid.querySelectorAll(".node-card").forEach((card) => card.onclick = (e) => {
-        if (e.target.closest("button")) return;
-        switchActiveNode(card.dataset.dUse);
-      });
-      grid.querySelectorAll("button[data-d-use]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.dUse));
-      grid.querySelectorAll("[data-d-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.dPing)));
-      grid.querySelectorAll("[data-d-uri]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.dUri)));
-      grid.querySelectorAll("[data-d-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.dEdit)));
+        return [ep.name, ep.server_addr, ep.transport || "", ds.node_groups?.[ep.name] || "", ds.disabled_nodes?.[ep.name] ? 0 : 1,
+          te?.transport || "", te?.active_port || 0, te?.srtt_ms || 0, te?.healthy_slots || 0, Math.round((te?.loss_pct || 0) * 10), te?.active_fec_pct || 0,
+          lp ? (lp.ok ? lp.latency_ms : -1) : null];
+      }),
+    ]);
+    if (dashSig !== lastDashSig) {
+      lastDashSig = dashSig;
+      if (!endpoints || !endpoints.length) {
+        grid.innerHTML = `<div class="empty-state"><p>暂无可用节点</p><button class="btn btn-primary btn-sm" id="btn-empty-add-dyn">立即添加或导入 kot://</button></div>`;
+        $("btn-empty-add-dyn").onclick = () => openNodeModal(-1);
+      } else {
+        const dashEps = isMobile ? endpoints.slice(0, 4) : endpoints;
+        grid.innerHTML = dashEps.map((ep, i) => {
+          const te = telMap[ep.name];
+          const lp = latencies?.[ep.name];
+          const isDis = !!ds.disabled_nodes?.[ep.name];
+          const isPinned = pinnedNode && pinnedNode === ep.name;
+          const isEffective = effectiveNode && effectiveNode === ep.name;
+          const latencyMs = (te && te.healthy_slots > 0 && te.srtt_ms > 0) ? te.srtt_ms : (lp?.ok ? lp.latency_ms : null);
+          const pingPill = latencyMs !== null
+            ? `<span class="pill ${latencyClass(latencyMs, true)} mono">${latencyMs}ms</span>`
+            : (lp ? `<span class="pill err">超时</span>` : `<span class="pill">未测</span>`);
+          const txText = te?.transport ? `${te.transport}${te.active_port ? " :" + te.active_port : ""}` : (ep.transport || cs.transport || "auto");
+          const detailText = isDis ? "已禁用（不建立连接）" : (te && te.healthy_slots > 0
+            ? `丢包 ${(te.loss_pct || 0).toFixed(1)}% · FEC ${te.active_fec_pct || 0}%`
+            : (ep.server_ports?.length ? `ports: ${ep.server_ports.join(",")}` : "待连接"));
+          const activeTag = isPinned ? `<span class="pill ok">生效中</span>` : (isEffective ? `<span class="pill ok">优选</span>` : (isDis ? `<span class="pill">禁用</span>` : ""));
+          return `<div class="node-card ${isPinned || isEffective ? "active" : ""}" data-d-use="${esc(ep.name)}" style="${isDis ? "opacity:.55" : ""}">
+            <div class="nc-head">
+              <div><div class="nc-name">${esc(ep.name)} ${activeTag}</div>${ds.node_groups?.[ep.name] ? `<span class="group-tag">${esc(ds.node_groups[ep.name])}</span>` : ""}</div>
+              ${pingPill}
+            </div>
+            <div class="nc-addr mono">${esc(ep.server_addr)}</div>
+            <div class="nc-meta mono">
+              <span class="badge-mini">${esc(txText)}</span>
+              <span class="muted">${esc(detailText)}</span>
+            </div>
+            <div class="nc-actions">
+              <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-d-use="${esc(ep.name)}">${isPinned ? "当前生效" : "设为生效"}</button>
+              <button class="btn btn-secondary btn-sm" data-d-ping="${i}">测速</button>
+              <button class="btn btn-ghost btn-sm" data-d-edit="${i}">编辑</button>
+            </div>
+          </div>`;
+        }).join("") + (isMobile && endpoints.length > 4
+          ? `<button class="btn btn-secondary" style="width:100%" id="btn-dash-more-nodes">查看全部 ${endpoints.length} 个节点 →</button>` : "");
+        grid.querySelectorAll(".node-card").forEach((card) => card.onclick = (e) => {
+          if (e.target.closest("button")) return;
+          switchActiveNode(card.dataset.dUse);
+        });
+        grid.querySelectorAll("button[data-d-use]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.dUse));
+        grid.querySelectorAll("[data-d-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.dPing)));
+        grid.querySelectorAll("[data-d-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.dEdit)));
+        const moreBtn = $("btn-dash-more-nodes");
+        if (moreBtn) moreBtn.onclick = () => switchTab("nodes");
+      }
     }
 
-    // Group filter chips on Nodes tab
+    // Group filter chips on Nodes tab (dirty-checked)
     const groups = new Set(["ALL"]);
     (endpoints || []).forEach((ep) => { if (ds.node_groups?.[ep.name]) groups.add(ds.node_groups[ep.name]); });
     if (!groups.has(activeGroupFilter)) activeGroupFilter = "ALL";
-    $("group-filter-bar").innerHTML = [...groups].map((g) =>
-      `<button class="chip ${activeGroupFilter === g ? "active" : ""}" data-grp="${esc(g)}">${g === "ALL" ? "全部" : esc(g)}</button>`
-    ).join("");
-    $("group-filter-bar").querySelectorAll("[data-grp]").forEach((b) => b.onclick = () => { activeGroupFilter = b.dataset.grp; renderStatus(); });
+    const groupsSig = JSON.stringify([activeGroupFilter, [...groups]]);
+    if (groupsSig !== lastGroupsSig) {
+      lastGroupsSig = groupsSig;
+      $("group-filter-bar").innerHTML = [...groups].map((g) =>
+        `<button class="chip ${activeGroupFilter === g ? "active" : ""}" data-grp="${esc(g)}">${g === "ALL" ? "全部" : esc(g)}</button>`
+      ).join("");
+      $("group-filter-bar").querySelectorAll("[data-grp]").forEach((b) => b.onclick = () => { activeGroupFilter = b.dataset.grp; renderStatus(); });
+    }
 
-    // Nodes Table
+    // Nodes Table (Desktop) & Compact Cards (Mobile) — dirty-checked!
     const kw = ($("node-search")?.value || "").trim().toLowerCase();
-    const ntb = $("nodes-list-body");
     const rows = (endpoints || []).map((ep, i) => ({ ep, i })).filter(({ ep }) => {
       const grp = ds.node_groups?.[ep.name] || "";
       if (activeGroupFilter !== "ALL" && grp !== activeGroupFilter) return false;
       if (kw && !ep.name.toLowerCase().includes(kw) && !ep.server_addr.toLowerCase().includes(kw) && !grp.toLowerCase().includes(kw)) return false;
       return true;
     });
-    if (!rows.length) {
-      ntb.innerHTML = `<tr><td colspan="5" class="empty-cell">无匹配节点</td></tr>`;
-    } else {
-      ntb.innerHTML = rows.map(({ ep, i }) => {
-        const lp = latencies?.[ep.name];
-        const badges = [];
-        if (ep.server_ports?.length) badges.push(`<span class="badge-mini">ports:${esc(ep.server_ports.join(","))}</span>`);
-        if (ep.kcp?.max_bandwidth_mbps) badges.push(`<span class="badge-mini">≤${ep.kcp.max_bandwidth_mbps}M</span>`);
-        if (ep.xhttp?.cf_dynamic?.enabled) badges.push(`<span class="badge-mini">CF</span>`);
-        const txSel = `<select class="inline-tx-select" data-tx-idx="${i}">
-          <option value="" ${!ep.transport ? "selected" : ""}>继承(${esc(cs.transport || "auto")})</option>
-          <option value="auto" ${ep.transport === "auto" ? "selected" : ""}>自动 T1→T3</option>
-          <option value="faketcp" ${ep.transport === "faketcp" ? "selected" : ""}>T1 Fake-TCP</option>
-          <option value="udp" ${ep.transport === "udp" ? "selected" : ""}>T2 UDP-H3</option>
-          <option value="xhttp" ${ep.transport === "xhttp" ? "selected" : ""}>T3 XHTTP</option>
-        </select>`;
-        const isPinned = pinnedNode && pinnedNode === ep.name;
-        const pingTxt = lp ? `<span class="pill ${latencyClass(lp.latency_ms, lp.ok)} mono">${lp.ok ? lp.latency_ms + "ms" : "超时"}</span>` : `<span class="pill">未测</span>`;
-        return `<tr class="${isPinned ? "active-node-row" : ""}">
-          <td><strong>${esc(ep.name)}</strong> ${isPinned ? `<span class="pill ok">生效中</span>` : ""}${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
-          <td class="mono">${esc(ep.server_addr)}</td>
-          <td>${txSel} ${badges.join(" ")}</td>
-          <td>${pingTxt}</td>
-          <td><div class="row-actions">
-            <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-use-node="${esc(ep.name)}">${isPinned ? "生效中" : "启用"}</button>
-            <button class="btn btn-ghost btn-sm" data-ping="${i}">测速</button>
-            <button class="btn btn-ghost btn-sm" data-export="${i}">URI</button>
-            <button class="btn btn-secondary btn-sm" data-edit="${i}">编辑</button>
-            <button class="btn btn-danger btn-sm" data-del="${i}">删除</button>
-          </div></td>
-        </tr>`;
-      }).join("");
-      ntb.querySelectorAll("[data-use-node]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.useNode));
-      ntb.querySelectorAll("[data-tx-idx]").forEach((sel) => sel.onchange = async () => {
-        try {
-          await api("/api/control/transport", { method: "POST", body: { index: Number(sel.dataset.txIdx), transport: sel.value } });
-          toast(`代理方式已切换：${sel.value || "继承全局"}`);
-          loadConfig(); refreshStatus();
-        } catch (err) { toast(err.message, "err"); }
-      });
-      ntb.querySelectorAll("[data-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.ping)));
-      ntb.querySelectorAll("[data-export]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.export)));
-      ntb.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.edit)));
-      ntb.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => delNode(Number(b.dataset.del)));
+    const listSig = JSON.stringify([
+      pinnedNode, cs.transport, activeGroupFilter, kw,
+      rows.map(({ ep, i }) => [i, ep.name, ep.server_addr, ep.transport || "", ds.node_groups?.[ep.name] || "", ds.disabled_nodes?.[ep.name] ? 0 : 1, latencies?.[ep.name]?.latency_ms || 0, latencies?.[ep.name]?.ok ? 1 : (latencies?.[ep.name] ? -1 : 0)]),
+    ]);
+
+    if (listSig !== lastNodesSig) {
+      lastNodesSig = listSig;
+      const ntb = $("nodes-list-body");
+      if (!rows.length) {
+        ntb.innerHTML = `<tr><td colspan="6" class="empty-cell">无匹配节点</td></tr>`;
+      } else {
+        ntb.innerHTML = rows.map(({ ep, i }) => {
+          const lp = latencies?.[ep.name];
+          const isEn = !ds.disabled_nodes?.[ep.name];
+          const isPinned = pinnedNode && pinnedNode === ep.name;
+          const txSel = `<select class="inline-tx-select" data-tx-idx="${i}">
+            <option value="" ${!ep.transport ? "selected" : ""}>继承(${esc(cs.transport || "auto")})</option>
+            <option value="auto" ${ep.transport === "auto" ? "selected" : ""}>自动</option>
+            <option value="faketcp" ${ep.transport === "faketcp" ? "selected" : ""}>T1 TCP</option>
+            <option value="udp" ${ep.transport === "udp" ? "selected" : ""}>T2 UDP</option>
+            <option value="xhttp" ${ep.transport === "xhttp" ? "selected" : ""}>T3 XHTTP</option>
+          </select>`;
+          const pingTxt = lp ? `<span class="pill ${latencyClass(lp.latency_ms, lp.ok)} mono">${lp.ok ? lp.latency_ms + "ms" : "超时"}</span>` : `<span class="pill">未测</span>`;
+          return `<tr class="${isPinned ? "active-node-row" : ""} ${!isEn ? "disabled-node-row" : ""}">
+            <td><input type="checkbox" data-toggle-node="${esc(ep.name)}" ${isEn ? "checked" : ""} title="启用/禁用该节点连接"></td>
+            <td><strong>${esc(ep.name)}</strong> ${isPinned ? `<span class="pill ok">生效中</span>` : ""}${ds.node_groups?.[ep.name] ? `<div><span class="group-tag">${esc(ds.node_groups[ep.name])}</span></div>` : ""}</td>
+            <td class="mono">${esc(ep.server_addr)}</td>
+            <td>${txSel}</td>
+            <td>${pingTxt}</td>
+            <td><div class="row-actions">
+              <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-use-node="${esc(ep.name)}">${isPinned ? "生效中" : "启用"}</button>
+              <button class="btn btn-ghost btn-sm" data-ping="${i}">测速</button>
+              <button class="btn btn-ghost btn-sm" data-export="${i}">URI</button>
+              <button class="btn btn-secondary btn-sm" data-edit="${i}">编辑</button>
+              <button class="btn btn-danger btn-sm" data-del="${i}">删除</button>
+            </div></td>
+          </tr>`;
+        }).join("");
+        ntb.querySelectorAll("[data-toggle-node]").forEach((el) => el.onchange = () => toggleNodeEnabled(el.dataset.toggleNode, el.checked));
+        ntb.querySelectorAll("[data-use-node]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.useNode));
+        ntb.querySelectorAll("[data-tx-idx]").forEach((sel) => sel.onchange = async () => {
+          try {
+            await api("/api/control/transport", { method: "POST", body: { index: Number(sel.dataset.txIdx), transport: sel.value } });
+            toast(`代理方式已切换：${sel.value || "继承全局"}`);
+            loadConfig(); refreshStatus();
+          } catch (err) { toast(err.message, "err"); }
+        });
+        ntb.querySelectorAll("[data-ping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.ping)));
+        ntb.querySelectorAll("[data-export]").forEach((b) => b.onclick = () => exportURI(Number(b.dataset.export)));
+        ntb.querySelectorAll("[data-edit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.edit)));
+        ntb.querySelectorAll("[data-del]").forEach((b) => b.onclick = () => delNode(Number(b.dataset.del)));
+      }
     }
 
-    // Balancer Scores
+    if (listSig !== lastMobNodesSig) {
+      lastMobNodesSig = listSig;
+      const ml = $("nodes-mobile-list");
+      if (ml) {
+        if (!rows.length) {
+          ml.innerHTML = `<div class="card"><div class="empty-state"><p>无匹配节点</p></div></div>`;
+        } else {
+          ml.innerHTML = rows.map(({ ep, i }) => {
+            const lp = latencies?.[ep.name];
+            const isEn = !ds.disabled_nodes?.[ep.name];
+            const isPinned = pinnedNode && pinnedNode === ep.name;
+            const grp = ds.node_groups?.[ep.name] || "";
+            const badges = [];
+            if (grp) badges.push(`<span class="group-tag">${esc(grp)}</span>`);
+            if (ep.server_ports?.length) badges.push(`<span class="badge-mini">ports:${esc(ep.server_ports.join(","))}</span>`);
+            if (ep.xhttp?.cf_dynamic?.enabled) badges.push(`<span class="badge-mini">CF</span>`);
+            const pingTxt = lp ? `<span class="pill ${latencyClass(lp.latency_ms, lp.ok)} mono">${lp.ok ? lp.latency_ms + "ms" : "超时"}</span>` : `<span class="pill">未测</span>`;
+            const txSel = `<select class="inline-tx-select" data-mtx-idx="${i}">
+              <option value="" ${!ep.transport ? "selected" : ""}>继承</option>
+              <option value="auto" ${ep.transport === "auto" ? "selected" : ""}>自动</option>
+              <option value="faketcp" ${ep.transport === "faketcp" ? "selected" : ""}>T1 TCP</option>
+              <option value="udp" ${ep.transport === "udp" ? "selected" : ""}>T2 UDP</option>
+              <option value="xhttp" ${ep.transport === "xhttp" ? "selected" : ""}>T3 XHTTP</option>
+            </select>`;
+            return `<div class="nm-card ${isPinned ? "active" : ""} ${!isEn ? "disabled" : ""}">
+              <div class="nm-top">
+                <input type="checkbox" data-mtoggle="${esc(ep.name)}" ${isEn ? "checked" : ""} style="width:16px;height:16px;flex-shrink:0">
+                <div class="nm-title">${esc(ep.name)} ${isPinned ? `<span class="pill ok">生效</span>` : ""}</div>
+                ${pingTxt}
+              </div>
+              <div class="nm-addr mono">${esc(ep.server_addr)}</div>
+              ${badges.length ? `<div class="nm-meta">${badges.join(" ")}</div>` : ""}
+              <div class="nm-actions">
+                <button class="btn ${isPinned ? "btn-primary" : "btn-secondary"} btn-sm" data-muse="${esc(ep.name)}">${isPinned ? "生效中" : "启用"}</button>
+                ${txSel}
+                <button class="btn btn-ghost btn-sm" data-mping="${i}">测速</button>
+                <button class="btn btn-ghost btn-sm" data-medit="${i}">编辑</button>
+                <button class="btn btn-danger btn-sm" data-mdel="${i}">删</button>
+              </div>
+            </div>`;
+          }).join("");
+          ml.querySelectorAll("[data-mtoggle]").forEach((el) => el.onchange = () => toggleNodeEnabled(el.dataset.mtoggle, el.checked));
+          ml.querySelectorAll("[data-muse]").forEach((b) => b.onclick = () => switchActiveNode(b.dataset.muse));
+          ml.querySelectorAll("[data-mtx-idx]").forEach((sel) => sel.onchange = async () => {
+            try {
+              await api("/api/control/transport", { method: "POST", body: { index: Number(sel.dataset.mtxIdx), transport: sel.value } });
+              toast(`代理方式已切换：${sel.value || "继承全局"}`);
+              loadConfig(); refreshStatus();
+            } catch (err) { toast(err.message, "err"); }
+          });
+          ml.querySelectorAll("[data-mping]").forEach((b) => b.onclick = () => pingOne(Number(b.dataset.mping)));
+          ml.querySelectorAll("[data-medit]").forEach((b) => b.onclick = () => openNodeModal(Number(b.dataset.medit)));
+          ml.querySelectorAll("[data-mdel]").forEach((b) => b.onclick = () => delNode(Number(b.dataset.mdel)));
+        }
+      }
+    }
+
+    // Balancer Scores (dirty-checked)
     const scEl = $("balancer-scores");
     if (rt?.scores?.length) {
-      const maxS = Math.max(1, ...rt.scores.map((s) => Number(s.score || 0)));
-      scEl.innerHTML = rt.scores.map((sc) => {
-        const pct = Math.max(4, Math.min(100, (Number(sc.score || 0) / maxS) * 100));
-        return `<div class="score-chip">
-          <div style="display:flex;justify-content:space-between;align-items:center"><strong>${esc(sc.name)}</strong>${rt.selected === sc.name ? `<span class="pill ok">优选</span>` : ""}</div>
-          <div class="muted mono" style="margin-top:4px">${sc.srtt_ms || 0}ms · ${(sc.loss_pct || 0).toFixed(1)}% · ${Number(sc.score || 0).toFixed(2)}</div>
-          <div class="score-bar"><i style="width:${pct.toFixed(0)}%"></i></div>
-        </div>`;
-      }).join("");
+      const scSig = JSON.stringify([rt.selected || "", rt.scores.map((s) => [s.name, s.srtt_ms, s.loss_pct, Number(s.score || 0).toFixed(2)])]);
+      if (scSig !== lastScoresSig) {
+        lastScoresSig = scSig;
+        const maxS = Math.max(1, ...rt.scores.map((s) => Number(s.score || 0)));
+        scEl.innerHTML = rt.scores.map((sc) => {
+          const pct = Math.max(4, Math.min(100, (Number(sc.score || 0) / maxS) * 100));
+          return `<div class="score-chip">
+            <div style="display:flex;justify-content:space-between;align-items:center"><strong>${esc(sc.name)}</strong>${rt.selected === sc.name ? `<span class="pill ok">优选</span>` : ""}</div>
+            <div class="muted mono" style="margin-top:4px">${sc.srtt_ms || 0}ms · ${(sc.loss_pct || 0).toFixed(1)}% · ${Number(sc.score || 0).toFixed(2)}</div>
+            <div class="score-bar"><i style="width:${pct.toFixed(0)}%"></i></div>
+          </div>`;
+        }).join("");
+      }
     }
+  }
+
+  async function toggleNodeEnabled(name, enabled) {
+    try {
+      await api("/api/endpoints/toggle", { method: "POST", body: { name, enabled } });
+      toast(enabled ? `已启用 ${name}` : `已禁用 ${name}（不再连接）`);
+      refreshStatus();
+    } catch (err) { toast(err.message, "err"); }
   }
   // Active Node Switching
   async function switchActiveNode(name) {
@@ -627,6 +759,7 @@
         $("set-kot-bin").value = ds.kot_binary_path || "";
         $("set-delay-url").value = ds.delay_test_url || "";
         $("set-autostart-core").checked = !!ds.auto_start_core;
+        $("set-single-active").checked = ds.single_active_mode !== undefined ? !!ds.single_active_mode : isMobile;
         $("and-mode").value = ds.android_proxy_mode || "vpn";
         $("and-root").checked = !!ds.android_use_root;
         $("and-bypass-lan").checked = ds.android_bypass_lan !== false;
@@ -1066,6 +1199,7 @@
       kot_binary_path: $("set-kot-bin").value.trim(),
       delay_test_url: $("set-delay-url").value.trim(),
       auto_start_core: $("set-autostart-core").checked,
+      single_active_mode: $("set-single-active").checked,
       allow_lan: $("set-allow-lan").value === "true",
       android_proxy_mode: $("and-mode").value,
       android_use_root: $("and-root").checked,
@@ -1135,23 +1269,42 @@
   $("btn-save-raw-restart").onclick = () => saveRaw(true);
 
   // Logs
+  function logLineHTML(e) {
+    return `<div class="log-line ${esc(e.level)}"><span class="log-time">${esc(e.time ? new Date(e.time).toLocaleTimeString() : "")}</span><span class="log-src">${esc(e.source)}</span>${esc(e.message)}</div>`;
+  }
   function renderLogs() {
     const src = $("log-src").value, lvl = $("log-lvl").value, kw = $("log-kw").value.trim().toLowerCase();
     const items = logEntries.filter((e) => (src === "all" || e.source === src) && (lvl === "all" || e.level === lvl) && (!kw || e.message.toLowerCase().includes(kw)));
     const el = $("log-viewer");
-    el.innerHTML = items.slice(-400).map((e) => `<div class="log-line ${esc(e.level)}"><span class="log-time">${esc(e.time ? new Date(e.time).toLocaleTimeString() : "")}</span><span class="log-src">${esc(e.source)}</span>${esc(e.message)}</div>`).join("") || `<div class="muted">暂无日志</div>`;
+    el.innerHTML = items.slice(-300).map(logLineHTML).join("") || `<div class="muted">暂无日志</div>`;
+    if (!logPaused) el.scrollTop = el.scrollHeight;
+  }
+  function flushPendingLogs() {
+    logFlushTimer = null;
+    if (!logPending.length) return;
+    const batch = logPending;
+    logPending = [];
+    if (!$("tab-logs").classList.contains("active")) return;
+    const src = $("log-src").value, lvl = $("log-lvl").value, kw = $("log-kw").value.trim().toLowerCase();
+    const matched = batch.filter((e) => (src === "all" || e.source === src) && (lvl === "all" || e.level === lvl) && (!kw || e.message.toLowerCase().includes(kw)));
+    if (!matched.length) return;
+    const el = $("log-viewer");
+    el.insertAdjacentHTML("beforeend", matched.map(logLineHTML).join(""));
+    while (el.childElementCount > 320) el.removeChild(el.firstElementChild);
     if (!logPaused) el.scrollTop = el.scrollHeight;
   }
   async function initLogs() {
-    try { logEntries = (await api("/api/logs?limit=250")).entries || []; renderLogs(); } catch {}
+    try { logEntries = (await api("/api/logs?limit=200")).entries || []; renderLogs(); } catch {}
     if (logSource) logSource.close();
     const url = apiToken ? `${apiBase}/api/logs/stream?token=${encodeURIComponent(apiToken)}` : `${apiBase}/api/logs/stream`;
     logSource = new EventSource(url);
     logSource.onmessage = (ev) => {
       try {
-        logEntries.push(JSON.parse(ev.data));
-        if (logEntries.length > 1500) logEntries = logEntries.slice(-1500);
-        if ($("tab-logs").classList.contains("active")) renderLogs();
+        const entry = JSON.parse(ev.data);
+        logEntries.push(entry);
+        if (logEntries.length > 1200) logEntries = logEntries.slice(-1200);
+        logPending.push(entry);
+        if (!logFlushTimer) logFlushTimer = setTimeout(flushPendingLogs, 180);
       } catch {}
     };
   }
@@ -1170,12 +1323,18 @@
   };
   $("btn-clear-logs").onclick = async () => { await api("/api/logs/clear", { method: "POST" }); logEntries = []; renderLogs(); };
 
-  // Boot
+  // Boot (adaptive polling + pause when app is backgrounded)
   (async () => {
     await initBridge();
+    if (/iphone|ipad|ipod/i.test(navigator.userAgent)) {
+      document.body.classList.add("platform-ios");
+      isMobile = true;
+    }
+    if (document.body.classList.contains("platform-android")) isMobile = true;
     await refreshStatus();
     await loadConfig();
     initLogs();
-    setInterval(refreshStatus, 1500);
+    setInterval(() => { if (!document.hidden) refreshStatus(); }, isMobile ? 2500 : 1500);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshStatus(); });
   })();
 })();

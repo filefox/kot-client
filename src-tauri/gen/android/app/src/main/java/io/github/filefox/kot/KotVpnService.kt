@@ -35,6 +35,22 @@ class KotVpnService : VpnService() {
         @Volatile
         var isRunning: Boolean = false
             private set
+
+        @Volatile
+        private var activeInstance: KotVpnService? = null
+
+        @Volatile
+        private var lastNotifText: String = ""
+
+        fun updateSpeedNotification(text: String) {
+            val svc = activeInstance ?: return
+            if (!isRunning || text.isBlank() || text == lastNotifText) return
+            lastNotifText = text
+            runCatching {
+                val mgr = svc.getSystemService(NotificationManager::class.java)
+                mgr?.notify(NOTIF_ID, svc.buildNotification(text))
+            }
+        }
     }
 
     private var tunPfd: ParcelFileDescriptor? = null
@@ -48,6 +64,8 @@ class KotVpnService : VpnService() {
         }
         val mtu = intent?.getIntExtra(EXTRA_MTU, 1500) ?: 1500
         val bypassLan = intent?.getBooleanExtra(EXTRA_BYPASS_LAN, true) ?: true
+        activeInstance = this
+        lastNotifText = ""
         startForegroundCompat(buildNotification("kot VPN 运行中"))
         Thread {
             startVpn(mtu.coerceIn(1280, 9000), bypassLan)
@@ -141,6 +159,8 @@ class KotVpnService : VpnService() {
 
     private fun stopVpn() {
         isRunning = false
+        activeInstance = null
+        lastNotifText = ""
         val pfdToClose = tunPfd
         tunPfd = null
         // Ask kotctl to detach gVisor first, then close the TUN fd so gVisor does not spin on EBADF.

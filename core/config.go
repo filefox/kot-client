@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -517,6 +518,8 @@ type AppSettings struct {
 	DelayTestURL        string             `json:"delay_test_url"`
 	NodeGroups          map[string]string  `json:"node_groups,omitempty"`
 	ActiveNode          string             `json:"active_node,omitempty"`
+	DisabledNodes       map[string]bool    `json:"disabled_nodes,omitempty"`
+	SingleActiveMode    *bool              `json:"single_active_mode,omitempty"`
 	RuleSubscriptions   []RuleSubscription `json:"rule_subscriptions,omitempty"`
 	AndroidProxyMode    string             `json:"android_proxy_mode"` // vpn | proxy
 	AndroidUseRoot      bool               `json:"android_use_root"`
@@ -530,12 +533,29 @@ type AppSettings struct {
 
 func boolPtr(v bool) *bool { return &v }
 
+func (s AppSettings) IsSingleActiveMode() bool {
+	if s.SingleActiveMode != nil {
+		return *s.SingleActiveMode
+	}
+	return runtime.GOOS == "android" || runtime.GOOS == "ios"
+}
+
+func (s AppSettings) IsNodeEnabled(name string) bool {
+	if s.DisabledNodes == nil {
+		return true
+	}
+	return !s.DisabledNodes[name]
+}
+
 func DefaultAppSettings(dataDir string) AppSettings {
+	singleDef := runtime.GOOS == "android" || runtime.GOOS == "ios"
 	return AppSettings{
 		KotConfigPath:     filepath.Join(dataDir, "client.yaml"),
 		AutoStartCore:     true,
 		DelayTestURL:      "http://cp.cloudflare.com/generate_204",
 		NodeGroups:        map[string]string{},
+		DisabledNodes:     map[string]bool{},
+		SingleActiveMode:  &singleDef,
 		RuleSubscriptions: DefaultRuleSubscriptions(),
 		AndroidProxyMode:  "vpn",
 		AndroidUseRoot:    false,
@@ -556,6 +576,13 @@ func (s *AppSettings) Normalize(dataDir string) {
 	}
 	if s.NodeGroups == nil {
 		s.NodeGroups = map[string]string{}
+	}
+	if s.DisabledNodes == nil {
+		s.DisabledNodes = map[string]bool{}
+	}
+	if s.SingleActiveMode == nil {
+		v := runtime.GOOS == "android" || runtime.GOOS == "ios"
+		s.SingleActiveMode = &v
 	}
 	if s.RuleSubscriptions == nil {
 		s.RuleSubscriptions = DefaultRuleSubscriptions()

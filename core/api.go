@@ -133,6 +133,7 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/endpoints", s.handleEndpoints)
+	mux.HandleFunc("/api/endpoints/toggle", s.handleEndpointToggle)
 	mux.HandleFunc("/api/endpoints/", s.handleEndpointItem)
 	mux.HandleFunc("/api/uri/import", s.handleURIImport)
 	mux.HandleFunc("/api/uri/export/", s.handleURIExport)
@@ -220,6 +221,7 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		lats[k] = v
 	}
 	s.mu.RUnlock()
+	connectedEps, _ := selectRuntimeEndpoints(kc, ds)
 
 	tunActive := s.tunBridge != nil && s.tunBridge.Active()
 	if tel != nil && tel.Routing != nil && tel.Routing.TUNActive {
@@ -253,8 +255,12 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			"cf_domain_count":    len(cfDomains),
 			"cf_preferred_count": len(kc.XHTTP.CFDynamic.PreferredIPs),
 			"cf_origin_port":     kc.XHTTP.CFDynamic.OriginPort,
-			"cf_auto_select":     kc.XHTTP.CFDynamic.AutoSelectIP == nil || *kc.XHTTP.CFDynamic.AutoSelectIP,
-			"active_node":        ds.ActiveNode,
+			"cf_auto_select":       kc.XHTTP.CFDynamic.AutoSelectIP == nil || *kc.XHTTP.CFDynamic.AutoSelectIP,
+			"active_node":          ds.ActiveNode,
+			"single_active_mode":   ds.IsSingleActiveMode(),
+			"total_node_count":     len(kc.Endpoints),
+			"enabled_node_count":   countEnabledNodes(kc.Endpoints, ds),
+			"connected_node_count": len(connectedEps),
 		},
 		"endpoints": kc.Endpoints,
 		"latencies": lats,
@@ -585,6 +591,11 @@ func (s *ControlServer) handleActiveNode(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		selected := kc.Endpoints[foundIdx]
+		if ds.DisabledNodes == nil {
+			ds.DisabledNodes = map[string]bool{}
+		}
+		// Selecting a node automatically enables it.
+		delete(ds.DisabledNodes, selected.Name)
 		if foundIdx > 0 {
 			reordered := make([]EndpointConfig, 0, len(kc.Endpoints))
 			reordered = append(reordered, selected)
@@ -615,6 +626,72 @@ func (s *ControlServer) handleActiveNode(w http.ResponseWriter, r *http.Request)
 		"active_node": ds.ActiveNode,
 		"balancer":    kc.Routing.Balancer,
 		"endpoints":   kc.Endpoints,
+	})
+}
+
+func countEnabledNodes(eps []EndpointConfig, ds AppSettings) int {
+	n := 0
+	for _, ep := range eps {
+		if ds.IsNodeEnabled(ep.Name) {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *ControlServer) handleEndpointToggle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Name    string `json:"name"`
+		Enabled bool   `json:"enabled"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	kc, _ := s.KotConfig()
+	exists := false
+	for _, ep := range kc.Endpoints {
+		if ep.Name == name {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		writeErr(w, http.StatusNotFound, "endpoint not found")
+		return
+	}
+	ds := s.Settings()
+	if ds.DisabledNodes == nil {
+		ds.DisabledNodes = map[string]bool{}
+	}
+	if body.Enabled {
+		delete(ds.DisabledNodes, name)
+	} else {
+		ds.DisabledNodes[name] = true
+		if strings.EqualFold(ds.ActiveNode, name) {
+			ds.ActiveNode = ""
+		}
+	}
+	if err := SaveAppSettings(s.dataDir, ds); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.mu.Lock()
+	s.settings = ds
+	s.mu.Unlock()
+	if s.sup.Status(ds.KotBinaryPath).State == StateRunning && countEnabledNodes(kc.Endpoints, ds) > 0 {
+		_ = s.sup.HotReload(ds)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"name":           name,
+		"enabled":        body.Enabled,
+		"disabled_nodes": ds.DisabledNodes,
 	})
 }
 
@@ -680,6 +757,10 @@ func (s *ControlServer) handleEndpointItem(w http.ResponseWriter, r *http.Reques
 		ds := s.Settings()
 		if oldName != body.Endpoint.Name {
 			delete(ds.NodeGroups, oldName)
+			if ds.DisabledNodes != nil && ds.DisabledNodes[oldName] {
+				delete(ds.DisabledNodes, oldName)
+				ds.DisabledNodes[body.Endpoint.Name] = true
+			}
 			if strings.EqualFold(ds.ActiveNode, oldName) {
 				ds.ActiveNode = body.Endpoint.Name
 			}
@@ -707,6 +788,9 @@ func (s *ControlServer) handleEndpointItem(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		delete(ds.NodeGroups, removed)
+		if ds.DisabledNodes != nil {
+			delete(ds.DisabledNodes, removed)
+		}
 		_ = SaveAppSettings(s.dataDir, ds)
 		s.mu.Lock()
 		s.settings = ds
