@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -114,10 +115,13 @@ type Supervisor struct {
 	asRoot         bool
 	version        string
 	versionTag     string
-	desiredRunning bool
-	crashCount     int
-	lastSettings   AppSettings
-	startedAt      time.Time
+	desiredRunning       bool
+	crashCount           int
+	lastSettings         AppSettings
+	startedAt            time.Time
+	actualMixedListen    string
+	actualDNSListen      string
+	actualProviderListen string
 
 	verCacheMu sync.Mutex
 	verPath    string
@@ -329,9 +333,71 @@ func selectRuntimeEndpoints(cfg KotConfig, settings AppSettings) ([]EndpointConf
 	return enabled, false
 }
 
+func (s *Supervisor) ActualMixedListen(fallback string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.actualMixedListen != "" {
+		return s.actualMixedListen
+	}
+	return fallback
+}
+
+func (s *Supervisor) ActualProviderListen(fallback string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.actualProviderListen != "" {
+		return s.actualProviderListen
+	}
+	return fallback
+}
+
+func pickFreePortIfBusy(listen string, isUDP bool) (string, bool) {
+	addr := strings.TrimSpace(listen)
+	if addr == "" {
+		return "", false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr, false
+	}
+	probeAddr := addr
+	if host == "0.0.0.0" || host == "" {
+		probeAddr = "127.0.0.1:" + strings.TrimPrefix(addr, host+":")
+	}
+	if isUDP {
+		if pc, uerr := net.ListenPacket("udp", probeAddr); uerr == nil {
+			_ = pc.Close()
+			return addr, false
+		}
+		pc, uerr := net.ListenPacket("udp", net.JoinHostPort(host, "0"))
+		if uerr != nil {
+			return addr, false
+		}
+		free := pc.LocalAddr().String()
+		_ = pc.Close()
+		return free, true
+	}
+	if ln, terr := net.Listen("tcp", probeAddr); terr == nil {
+		_ = ln.Close()
+		return addr, false
+	}
+	bindHost := host
+	if bindHost == "" {
+		bindHost = "127.0.0.1"
+	}
+	ln, terr := net.Listen("tcp", net.JoinHostPort(bindHost, "0"))
+	if terr != nil {
+		return addr, false
+	}
+	free := ln.Addr().String()
+	_ = ln.Close()
+	return free, true
+}
+
 // prepareRuntimeConfig writes client.runtime.yaml containing only the enabled
 // (or single active on mobile) endpoints while leaving client.yaml intact.
-func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings) (string, int, error) {
+// It also auto-shifts local listener ports if another app holds e.g. :7890.
+func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings, resolvePorts bool) (string, int, error) {
 	selected, single := selectRuntimeEndpoints(cfg, settings)
 	if len(selected) == 0 {
 		return "", 0, errors.New("没有启用的节点，请先在「节点」页启用至少一个节点")
@@ -341,6 +407,43 @@ func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings) (
 	if single {
 		rt.Routing.Balancer = "fallback"
 	}
+	if resolvePorts {
+		if rt.Mixed.Listen != "" {
+			if next, shifted := pickFreePortIfBusy(rt.Mixed.Listen, false); shifted {
+				s.logs.Add("kotctl", fmt.Sprintf("mixed port %s occupied; switched runtime to %s", rt.Mixed.Listen, next))
+				rt.Mixed.Listen = next
+			}
+		}
+		if rt.DNS.Listen != "" {
+			if next, shifted := pickFreePortIfBusy(rt.DNS.Listen, true); shifted {
+				s.logs.Add("kotctl", fmt.Sprintf("dns port %s occupied; switched runtime to %s", rt.DNS.Listen, next))
+				rt.DNS.Listen = next
+			}
+		}
+		if rt.ClashProvider.Listen != "" {
+			if next, shifted := pickFreePortIfBusy(rt.ClashProvider.Listen, false); shifted {
+				s.logs.Add("kotctl", fmt.Sprintf("provider port %s occupied; switched runtime to %s", rt.ClashProvider.Listen, next))
+				rt.ClashProvider.Listen = next
+			}
+		}
+		s.mu.Lock()
+		s.actualMixedListen = rt.Mixed.Listen
+		s.actualDNSListen = rt.DNS.Listen
+		s.actualProviderListen = rt.ClashProvider.Listen
+		s.mu.Unlock()
+	} else {
+		s.mu.RLock()
+		if s.actualMixedListen != "" {
+			rt.Mixed.Listen = s.actualMixedListen
+		}
+		if s.actualDNSListen != "" {
+			rt.DNS.Listen = s.actualDNSListen
+		}
+		if s.actualProviderListen != "" {
+			rt.ClashProvider.Listen = s.actualProviderListen
+		}
+		s.mu.RUnlock()
+	}
 	rtPath := s.runtimeConfigPath()
 	if _, err := SaveKotConfig(rtPath, rt); err != nil {
 		return "", 0, fmt.Errorf("写入运行时配置失败: %w", err)
@@ -348,39 +451,28 @@ func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings) (
 	return rtPath, len(selected), nil
 }
 
-// cleanupStaleProcess terminates any orphaned kot / libkot.so instance recorded in
-// kot.pid so a fresh Start never fails with "bind: address already in use" on :7890.
-func (s *Supervisor) cleanupStaleProcess() {
-	pf := s.pidFilePath()
-	raw, err := os.ReadFile(pf)
-	if err != nil {
-		return
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 0 || pid == os.Getpid() {
-		_ = os.Remove(pf)
+// terminatePID kills a verified kot/libkot.so PID gracefully then forcefully.
+func (s *Supervisor) terminatePID(pid int) {
+	if pid <= 0 || pid == os.Getpid() {
 		return
 	}
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 		cmdRaw, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
 		if cerr != nil {
-			_ = os.Remove(pf)
 			return
 		}
 		cmdline := strings.ToLower(string(cmdRaw))
-		if !strings.Contains(cmdline, "kot") {
-			_ = os.Remove(pf)
+		if !strings.Contains(cmdline, "libkot.so") && !strings.Contains(cmdline, "/kot\x00") {
 			return
 		}
 	}
 	proc, err := os.FindProcess(pid)
 	if err != nil {
-		_ = os.Remove(pf)
 		return
 	}
 	if SignalTerminate(proc) {
-		for i := 0; i < 15; i++ {
-			time.Sleep(100 * time.Millisecond)
+		for i := 0; i < 12; i++ {
+			time.Sleep(80 * time.Millisecond)
 			if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 				if _, e := os.Stat(fmt.Sprintf("/proc/%d", pid)); e != nil {
 					break
@@ -391,11 +483,47 @@ func (s *Supervisor) cleanupStaleProcess() {
 	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
 		if _, e := os.Stat(fmt.Sprintf("/proc/%d", pid)); e == nil {
 			_ = proc.Kill()
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(120 * time.Millisecond)
 		}
 	}
-	_ = os.Remove(pf)
 	s.logs.Add("kotctl", fmt.Sprintf("cleaned up stale kot process (PID=%d)", pid))
+}
+
+// cleanupStaleProcess terminates any orphaned kot / libkot.so instance (both from
+// kot.pid and by scanning /proc on Linux/Android after APK reinstall/upgrade).
+func (s *Supervisor) cleanupStaleProcess() {
+	pf := s.pidFilePath()
+	seen := map[int]bool{}
+	if raw, err := os.ReadFile(pf); err == nil {
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 {
+			seen[pid] = true
+			s.terminatePID(pid)
+		}
+		_ = os.Remove(pf)
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		entries, err := os.ReadDir("/proc")
+		if err == nil {
+			myPID := os.Getpid()
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					continue
+				}
+				pid, perr := strconv.Atoi(ent.Name())
+				if perr != nil || pid <= 0 || pid == myPID || seen[pid] {
+					continue
+				}
+				cmdRaw, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+				if cerr != nil {
+					continue
+				}
+				cmdLow := strings.ToLower(string(cmdRaw))
+				if strings.Contains(cmdLow, "libkot.so") {
+					s.terminatePID(pid)
+				}
+			}
+		}
+	}
 }
 
 func (s *Supervisor) Start(settings AppSettings) error {
@@ -432,7 +560,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		s.mu.Unlock()
 		return err
 	}
-	rtPath, activeCnt, err := s.prepareRuntimeConfig(cfg, settings)
+	rtPath, activeCnt, err := s.prepareRuntimeConfig(cfg, settings, true)
 	if err != nil {
 		s.mu.Lock()
 		s.state = StateError
@@ -470,6 +598,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		cmd = exec.Command(bin, coreArgs...)
 	}
 	HideCmdWindow(cmd)
+	attachParentDeathSignal(cmd)
 	w := s.logs.Writer("kot")
 	cmd.Stdout = w
 	cmd.Stderr = w
@@ -486,35 +615,19 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	}
 	s.mu.Unlock()
 
-	if err := cmd.Start(); err != nil {
-		s.mu.Lock()
-		s.state = StateError
-		s.lastErr = err.Error()
-		s.mu.Unlock()
-		s.logs.Add("kot", "failed to start: "+err.Error())
-		return err
-	}
-
 	done := make(chan struct{})
-	s.mu.Lock()
-	s.cmd = cmd
-	s.doneCh = done
-	s.pid = cmd.Process.Pid
-	s.state = StateRunning
-	s.desiredRunning = true
-	s.lastSettings = settings
-	s.startedAt = time.Now()
-	s.mu.Unlock()
-	_ = os.WriteFile(s.pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
-
-	modeDesc := "unprivileged"
-	if effectivePriv {
-		modeDesc = "privileged"
-	}
-	s.logs.Add("kot", fmt.Sprintf("started %s %s (%s, endpoints=%d/%d, auto_fw=%v, PID=%d)", filepath.Base(bin), tag, modeDesc, activeCnt, len(cfg.Endpoints), autoFW, cmd.Process.Pid))
-
+	startCh := make(chan error, 1)
 	go func(c *exec.Cmd, ch chan struct{}) {
+		// Pin this goroutine's OS thread so Linux/Android Pdeathsig fires only when
+		// kotctl itself exits, never when an ephemeral Go worker thread terminates.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		defer close(ch)
+		if serr := c.Start(); serr != nil {
+			startCh <- serr
+			return
+		}
+		startCh <- nil
 		err := c.Wait()
 		var shouldRestart bool
 		var restartDelay time.Duration
@@ -571,6 +684,32 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		}
 	}(cmd, done)
 
+	if err := <-startCh; err != nil {
+		s.mu.Lock()
+		s.state = StateError
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		s.logs.Add("kot", "failed to start: "+err.Error())
+		return err
+	}
+
+	s.mu.Lock()
+	s.cmd = cmd
+	s.doneCh = done
+	s.pid = cmd.Process.Pid
+	s.state = StateRunning
+	s.desiredRunning = true
+	s.lastSettings = settings
+	s.startedAt = time.Now()
+	s.mu.Unlock()
+	_ = os.WriteFile(s.pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+
+	modeDesc := "unprivileged"
+	if effectivePriv {
+		modeDesc = "privileged"
+	}
+	s.logs.Add("kot", fmt.Sprintf("started %s %s (%s, endpoints=%d/%d, auto_fw=%v, PID=%d)", filepath.Base(bin), tag, modeDesc, activeCnt, len(cfg.Endpoints), autoFW, cmd.Process.Pid))
+
 	select {
 	case <-done:
 		s.mu.RLock()
@@ -596,7 +735,7 @@ func (s *Supervisor) HotReload(settings AppSettings) error {
 	}
 	cfg, _, exists, err := LoadKotConfig(settings.KotConfigPath)
 	if err == nil && exists {
-		if _, _, rerr := s.prepareRuntimeConfig(cfg, settings); rerr != nil {
+		if _, _, rerr := s.prepareRuntimeConfig(cfg, settings, false); rerr != nil {
 			return rerr
 		}
 	}

@@ -213,7 +213,7 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	coreSt := s.sup.Status(ds.KotBinaryPath)
 	var tel *KotStatusSnapshot
 	if coreSt.State == StateRunning {
-		tel = s.sup.FetchTelemetry(kc.ClashProvider.Listen)
+		tel = s.sup.FetchTelemetry(s.sup.ActualProviderListen(kc.ClashProvider.Listen))
 	}
 	s.mu.RLock()
 	lats := make(map[string]PingResult, len(s.latencies))
@@ -242,7 +242,7 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 			"mode":               kc.Routing.Mode,
 			"balancer":           kc.Routing.Balancer,
 			"transport":          kc.Transport,
-			"mixed_listen":       kc.Mixed.Listen,
+			"mixed_listen":       s.sup.ActualMixedListen(kc.Mixed.Listen),
 			"dns_listen":         kc.DNS.Listen,
 			"fake_ip":            kc.DNS.FakeIP != nil && *kc.DNS.FakeIP,
 			"sysproxy":           kc.SysProxy.Enabled,
@@ -354,6 +354,9 @@ func (s *ControlServer) handleStart(w http.ResponseWriter, r *http.Request) {
 	if err := s.sup.Start(ds); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.tunBridge != nil {
+		s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1020,7 +1023,7 @@ func (s *ControlServer) pingEndpoint(ctx context.Context, ep EndpointConfig, kc 
 
 	// Prefer live telemetry SRTT when kot v3.0.0 is running!
 	if s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning {
-		if tel := s.sup.FetchTelemetry(kc.ClashProvider.Listen); tel != nil {
+		if tel := s.sup.FetchTelemetry(s.sup.ActualProviderListen(kc.ClashProvider.Listen)); tel != nil {
 			for _, est := range tel.Endpoints {
 				if est.Name == ep.Name && est.HealthySlots > 0 && est.SRTTMs > 0 {
 					res.OK = true

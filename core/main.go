@@ -72,6 +72,8 @@ func main() {
 	if (*autoStart || ds.AutoStartCore) && exists && len(kc.Endpoints) > 0 {
 		if err := sup.Start(ds); err != nil {
 			logs.Add("kotctl", "WARNING: auto-start kot core failed: "+err.Error())
+		} else if tunBridge != nil {
+			tunBridge.UpdateMixedListen(sup.ActualMixedListen(kc.Mixed.Listen))
 		}
 	}
 
