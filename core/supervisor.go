@@ -295,6 +295,60 @@ func (s *Supervisor) Status(overridePath string) CoreStatus {
 	return st
 }
 
+func (s *Supervisor) pidFilePath() string {
+	return filepath.Join(s.dataDir, "kot.pid")
+}
+
+// cleanupStaleProcess terminates any orphaned kot / libkot.so instance recorded in
+// kot.pid so a fresh Start never fails with "bind: address already in use" on :7890.
+func (s *Supervisor) cleanupStaleProcess() {
+	pf := s.pidFilePath()
+	raw, err := os.ReadFile(pf)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 || pid == os.Getpid() {
+		_ = os.Remove(pf)
+		return
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		cmdRaw, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if cerr != nil {
+			_ = os.Remove(pf)
+			return
+		}
+		cmdline := strings.ToLower(string(cmdRaw))
+		if !strings.Contains(cmdline, "kot") {
+			_ = os.Remove(pf)
+			return
+		}
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		_ = os.Remove(pf)
+		return
+	}
+	if SignalTerminate(proc) {
+		for i := 0; i < 15; i++ {
+			time.Sleep(100 * time.Millisecond)
+			if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+				if _, e := os.Stat(fmt.Sprintf("/proc/%d", pid)); e != nil {
+					break
+				}
+			}
+		}
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "android" {
+		if _, e := os.Stat(fmt.Sprintf("/proc/%d", pid)); e == nil {
+			_ = proc.Kill()
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(pf)
+	s.logs.Add("kotctl", fmt.Sprintf("cleaned up stale kot process (PID=%d)", pid))
+}
+
 func (s *Supervisor) Start(settings AppSettings) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -304,6 +358,8 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	if cur == StateRunning || cur == StateStarting {
 		return nil
 	}
+	// Clean up any orphaned libkot.so / kot holding 127.0.0.1:7890 before starting.
+	s.cleanupStaleProcess()
 	bin, legacy := s.FindBinary(settings.KotBinaryPath)
 	if bin == "" {
 		err := errors.New("未找到 kot 核心二进制（kot / kot.exe / libkot.so）")
@@ -392,6 +448,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	s.lastSettings = settings
 	s.startedAt = time.Now()
 	s.mu.Unlock()
+	_ = os.WriteFile(s.pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 
 	modeDesc := "unprivileged"
 	if effectivePriv {
@@ -524,6 +581,7 @@ func (s *Supervisor) Stop() error {
 		}
 		CleanupFirewallRules()
 	}
+	_ = os.Remove(s.pidFilePath())
 	return nil
 }
 
