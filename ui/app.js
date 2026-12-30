@@ -230,22 +230,26 @@
     const { env, core, telemetry: tel, config_summary: cs, settings: ds, endpoints, latencies, tun_active } = state;
     const running = core.state === "running";
 
+    const isAndroidVpn = platformName === "android" && ds?.android_proxy_mode === "vpn";
+    const vpnPending = isAndroidVpn && running && !tun_active;
+    const fullyConnected = running && !vpnPending;
+
     $("sidebar-version").textContent = core.version_tag || "v3.0.0";
-    $("sidebar-status").className = `status-chip ${running ? "running" : ""}`;
-    $("sidebar-status-text").textContent = running ? "运行中" : "已停止";
-    $("mobile-status-dot").className = `mobile-brand-dot ${running ? "running" : ""}`;
+    $("sidebar-status").className = `status-chip ${fullyConnected ? "running" : ""}`;
+    $("sidebar-status-text").textContent = vpnPending ? "VPN 未挂载" : (running ? "运行中" : "已停止");
+    $("mobile-status-dot").className = `mobile-brand-dot ${fullyConnected ? "running" : ""}`;
 
-    $("btn-start-stop-label").textContent = running ? "停止" : "启动";
-    $("btn-start-stop").className = running ? "btn btn-danger" : "btn btn-primary";
-    $("hero-state-badge").className = `hero-badge ${running ? "running" : ""}`;
-    $("hero-state-badge").textContent = running ? "已连接" : (core.state === "error" ? "错误" : "待机中");
+    $("btn-start-stop-label").textContent = vpnPending ? "开启 VPN" : (running ? "停止" : "启动");
+    $("btn-start-stop").className = vpnPending ? "btn btn-primary" : (running ? "btn btn-danger" : "btn btn-primary");
+    $("hero-state-badge").className = `hero-badge ${fullyConnected ? "running" : ""}`;
+    $("hero-state-badge").textContent = vpnPending ? "VPN 未挂载" : (running ? "已连接" : (core.state === "error" ? "错误" : "待机中"));
 
-    $("mobile-hero-ring").className = `hero-ring ${running ? "connected" : ""}`;
-    $("btn-mobile-power").className = `hero-power ${running ? "connected" : ""}`;
-    $("mobile-power-label").textContent = running ? "已连接" : "点击连接";
+    $("mobile-hero-ring").className = `hero-ring ${fullyConnected ? "connected" : ""}`;
+    $("btn-mobile-power").className = `hero-power ${fullyConnected ? "connected" : ""}`;
+    $("mobile-power-label").textContent = vpnPending ? "开启 VPN" : (running ? "已连接" : "点击连接");
 
     const activeTx = tel?.endpoints?.[0]?.transport || cs.transport || "auto";
-    $("mobile-hero-meta").textContent = running ? `${activeTx} · ${tun_active ? "VPN TUN" : "代理模式"}` : "kot v3.0.0 · 待机";
+    $("mobile-hero-meta").textContent = running ? `${activeTx} · ${tun_active ? "VPN TUN" : (vpnPending ? "核心已就绪 · 待开启 VPN" : "代理模式")}` : "kot v3.0.0 · 待机";
 
     document.querySelectorAll("#mode-switch button").forEach((b) => b.classList.toggle("active", b.dataset.mode === cs.mode));
     document.querySelectorAll("#tx-switch button").forEach((b) => b.classList.toggle("active", b.dataset.tx === cs.transport));

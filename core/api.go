@@ -564,6 +564,25 @@ func (s *ControlServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		raw, err := s.saveAndMaybeReload(kc, body.Restart)
+		// Clear stale ActiveNode if the pinned endpoint was removed/renamed via raw config edit.
+		if s.Settings().ActiveNode != "" {
+			found := false
+			curActive := s.Settings().ActiveNode
+			for _, ep := range kc.Endpoints {
+				if strings.EqualFold(ep.Name, curActive) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				ds := s.Settings()
+				ds.ActiveNode = ""
+				_ = SaveAppSettings(s.dataDir, ds)
+				s.mu.Lock()
+				s.settings.ActiveNode = ""
+				s.mu.Unlock()
+			}
+		}
 		restartErr := ""
 		if err != nil {
 			restartErr = err.Error()
