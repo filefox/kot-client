@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Zero-root Android VpnService that captures device IP traffic into a TUN interface,
@@ -55,26 +56,38 @@ class KotVpnService : VpnService() {
     }
 
     private var tunPfd: ParcelFileDescriptor? = null
+    private val vpnLock = Any()
+    private val vpnGen = AtomicLong(0)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
         if (intent?.action == ACTION_STOP) {
-            stopVpn()
+            val stopGen = vpnGen.incrementAndGet()
+            stopVpn(stopGen)
             stopSelf()
             return START_NOT_STICKY
         }
+        val startGen = vpnGen.incrementAndGet()
         val mtu = intent?.getIntExtra(EXTRA_MTU, 1500) ?: 1500
         val bypassLan = intent?.getBooleanExtra(EXTRA_BYPASS_LAN, true) ?: true
         activeInstance = this
         lastNotifText = ""
-        startForegroundCompat(buildNotification("kot VPN 运行中"))
-        Thread {
-            startVpn(mtu.coerceIn(1280, 9000), bypassLan)
-        }.start()
+        startForegroundCompat(buildNotification("kot VPN 启动中..."))
+        Thread({
+            startVpn(startGen, mtu.coerceIn(1280, 9000), bypassLan)
+        }, "kot-vpn-start").apply {
+            isDaemon = true
+            start()
+        }
         return START_STICKY
     }
 
-    private fun startVpn(mtu: Int, bypassLan: Boolean) {
+    private fun startVpn(gen: Long, mtu: Int, bypassLan: Boolean) = synchronized(vpnLock) {
+        if (vpnGen.get() != gen) {
+            Log.i(TAG, "startVpn($gen) superseded by gen=${vpnGen.get()}, skipping")
+            return@synchronized
+        }
+        val t0 = System.currentTimeMillis()
         KotDaemonController.ensureStarted(this)
         try {
             val builder = Builder()
@@ -99,31 +112,46 @@ class KotVpnService : VpnService() {
             val pfd = builder.establish() ?: run {
                 Log.e(TAG, "VpnService.Builder.establish() returned null")
                 stopSelf()
-                return
+                return@synchronized
+            }
+            if (vpnGen.get() != gen) {
+                runCatching { pfd.close() }
+                return@synchronized
             }
             tunPfd?.close()
             tunPfd = pfd
 
             val sockPath = KotDaemonController.tunSocketFile(this).absolutePath
             var ok = false
-            repeat(15) {
+            repeat(20) {
+                if (vpnGen.get() != gen) return@repeat
                 if (!ok && sendTunFd(sockPath, pfd)) {
                     ok = true
                 } else if (!ok) {
-                    Thread.sleep(200)
+                    Thread.sleep(150)
                 }
             }
+            if (vpnGen.get() != gen) {
+                runCatching { pfd.close() }
+                if (tunPfd === pfd) tunPfd = null
+                return@synchronized
+            }
             isRunning = ok
+            val elapsed = System.currentTimeMillis() - t0
             if (!ok) {
-                Log.e(TAG, "Failed to hand off TUN fd to kotctl at $sockPath")
-                stopVpn()
+                Log.e(TAG, "Failed to hand off TUN fd to kotctl at $sockPath after ${elapsed}ms")
+                stopVpn(gen)
                 stopSelf()
             } else {
-                Log.i(TAG, "VPN TUN bridge active (mtu=$mtu, bypassLan=$bypassLan)")
+                Log.i(TAG, "VPN TUN bridge active in ${elapsed}ms (mtu=$mtu, bypassLan=$bypassLan, gen=$gen)")
+                runCatching {
+                    val mgr = getSystemService(NotificationManager::class.java)
+                    mgr?.notify(NOTIF_ID, buildNotification("kot VPN 已连接"))
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to establish VPN", e)
-            stopVpn()
+            stopVpn(gen)
             stopSelf()
         }
     }
@@ -167,24 +195,30 @@ class KotVpnService : VpnService() {
         }
     }
 
-    private fun stopVpn() {
+    private fun stopVpn(gen: Long = vpnGen.get()) {
         isRunning = false
         activeInstance = null
         lastNotifText = ""
         val pfdToClose = tunPfd
         tunPfd = null
-        // Ask kotctl to detach gVisor first, then close the TUN fd so gVisor does not spin on EBADF.
+        // Serialize detach with startVpn and skip detach if a newer startVpn has superseded us.
         Thread({
-            runCatching {
-                val conn = (URL("${KotDaemonController.API_URL}/api/tun/detach").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 500
-                    readTimeout = 500
+            synchronized(vpnLock) {
+                if (vpnGen.get() == gen) {
+                    runCatching {
+                        val conn = (URL("${KotDaemonController.API_URL}/api/tun/detach").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            connectTimeout = 500
+                            readTimeout = 500
+                        }
+                        conn.responseCode
+                        conn.disconnect()
+                    }
+                } else {
+                    Log.i(TAG, "stopVpn($gen) skipped remote detach (superseded by gen=${vpnGen.get()})")
                 }
-                conn.responseCode
-                conn.disconnect()
+                runCatching { pfdToClose?.close() }
             }
-            runCatching { pfdToClose?.close() }
         }, "kot-vpn-detach").apply {
             isDaemon = true
             start()

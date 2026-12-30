@@ -337,11 +337,14 @@ func (s *ControlServer) saveAndMaybeReload(kc KotConfig, reload bool) ([]byte, e
 	s.kotExists = true
 	s.mu.Unlock()
 	if s.tunBridge != nil {
-		s.tunBridge.UpdateMixedListen(kc.Mixed.Listen)
+		s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))
 	}
 	if reload {
 		if err := s.sup.HotReload(ds); err != nil {
 			return raw, err
+		}
+		if s.tunBridge != nil {
+			s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))
 		}
 	}
 	return raw, nil
@@ -391,6 +394,10 @@ func (s *ControlServer) handleRestart(w http.ResponseWriter, r *http.Request) {
 	if err := s.sup.Restart(s.Settings()); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.tunBridge != nil {
+		kc, _ := s.KotConfig()
+		s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

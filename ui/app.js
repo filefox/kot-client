@@ -567,21 +567,25 @@
   // Controls
   async function toggleStartStop() {
     const running = state?.core?.state === "running";
+    const isAndroidVpn = platformName === "android" && state?.settings?.android_proxy_mode === "vpn";
+    const vpnOn = !isAndroidVpn || !!(state?.tun_active || (window.KotAndroid?.isVpnRunning ? window.KotAndroid.isVpnRunning() : false));
     try {
-      if (running) {
+      if (running && vpnOn) {
         if (window.KotAndroid?.stopVpn) window.KotAndroid.stopVpn();
         else if (platformName === "android" && window.__TAURI__?.core?.invoke) await tauriInvoke("android_vpn_stop").catch(() => {});
         await api("/api/control/stop", { method: "POST" });
         toast("已停止");
       } else {
-        await api("/api/control/start", { method: "POST" });
-        if (platformName === "android" && state?.settings?.android_proxy_mode === "vpn") {
-          const mtu = state.settings.android_vpn_mtu || 1500;
-          const bypass = state.settings.android_bypass_lan !== false;
+        if (!running) {
+          await api("/api/control/start", { method: "POST" });
+        }
+        if (isAndroidVpn) {
+          const mtu = state?.settings?.android_vpn_mtu || 1500;
+          const bypass = state?.settings?.android_bypass_lan !== false;
           if (window.KotAndroid?.startVpn) window.KotAndroid.startVpn(mtu, bypass);
           else if (window.__TAURI__?.core?.invoke) await tauriInvoke("android_vpn_start", { mtu, bypassLan: bypass });
         }
-        toast("已启动");
+        toast(running ? "正在连接 VPN..." : "已启动");
       }
     } catch (e) { toast(e.message, "err"); }
     refreshStatus();
