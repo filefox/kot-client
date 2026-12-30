@@ -61,7 +61,7 @@ func NewControlServer(dataDir, listen, token, version string, logs *LogBuffer, s
 		kc = DefaultKotConfig()
 		exists = false
 	}
-	return &ControlServer{
+	cs := &ControlServer{
 		dataDir:   dataDir,
 		listen:    listen,
 		token:     strings.TrimSpace(token),
@@ -73,7 +73,17 @@ func NewControlServer(dataDir, listen, token, version string, logs *LogBuffer, s
 		kotCfg:    kc,
 		kotExists: exists,
 		latencies: make(map[string]PingResult),
-	}, nil
+	}
+	if sup != nil {
+		sup.SetOnRawPrivCached(func(avail bool, reason string) {
+			cs.mu.Lock()
+			cs.settings.RawPrivChecked = true
+			cs.settings.RawPrivAvailable = avail
+			cs.settings.RawPrivReason = reason
+			cs.mu.Unlock()
+		})
+	}
+	return cs, nil
 }
 
 func (s *ControlServer) Settings() AppSettings {
@@ -481,6 +491,16 @@ func (s *ControlServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err := decodeJSON(r, &ds); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		prev := s.Settings()
+		if ds.AndroidUseRoot != prev.AndroidUseRoot {
+			ds.RawPrivChecked = false
+			ds.RawPrivAvailable = false
+			ds.RawPrivReason = ""
+		} else {
+			ds.RawPrivChecked = prev.RawPrivChecked
+			ds.RawPrivAvailable = prev.RawPrivAvailable
+			ds.RawPrivReason = prev.RawPrivReason
 		}
 		ds.Normalize(s.dataDir)
 		if err := SaveAppSettings(s.dataDir, ds); err != nil {

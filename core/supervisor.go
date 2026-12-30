@@ -26,7 +26,10 @@ const (
 	StateError    = "error"
 )
 
-var semverRe = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
+var (
+	semverRe          = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
+	fakeTCPUnavailRe  = regexp.MustCompile(`Fake-TCP unavailable \(([^)]+)\)`)
+)
 
 type CoreStatus struct {
 	State              string `json:"state"`
@@ -122,6 +125,7 @@ type Supervisor struct {
 	actualMixedListen    string
 	actualDNSListen      string
 	actualProviderListen string
+	onRawPrivCached      func(avail bool, reason string)
 
 	verCacheMu sync.Mutex
 	verPath    string
@@ -136,6 +140,66 @@ func NewSupervisor(dataDir string, logs *LogBuffer) *Supervisor {
 		state:   StateStopped,
 		httpCli: &http.Client{Timeout: 1200 * time.Millisecond},
 	}
+}
+
+func (s *Supervisor) SetOnRawPrivCached(fn func(avail bool, reason string)) {
+	s.mu.Lock()
+	s.onRawPrivCached = fn
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) recordRawPrivDenied(reason string) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "permission denied"
+	}
+	s.mu.Lock()
+	if s.lastSettings.RawPrivChecked && !s.lastSettings.RawPrivAvailable && s.lastSettings.RawPrivReason == reason {
+		s.mu.Unlock()
+		return
+	}
+	s.lastSettings.RawPrivChecked = true
+	s.lastSettings.RawPrivAvailable = false
+	s.lastSettings.RawPrivReason = reason
+	cb := s.onRawPrivCached
+	s.mu.Unlock()
+
+	if ds, err := LoadAppSettings(s.dataDir); err == nil {
+		if !ds.RawPrivChecked || ds.RawPrivAvailable || ds.RawPrivReason != reason {
+			ds.RawPrivChecked = true
+			ds.RawPrivAvailable = false
+			ds.RawPrivReason = reason
+			_ = SaveAppSettings(s.dataDir, ds)
+		}
+	}
+	if cb != nil {
+		cb(false, reason)
+	}
+}
+
+type privDetectWriter struct {
+	dst      io.Writer
+	detected bool
+	mu       sync.Mutex
+	onDeny   func(reason string)
+}
+
+func (w *privDetectWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	check := !w.detected
+	w.mu.Unlock()
+	if check {
+		if m := fakeTCPUnavailRe.FindSubmatch(p); len(m) == 2 {
+			w.mu.Lock()
+			first := !w.detected
+			w.detected = true
+			w.mu.Unlock()
+			if first && w.onDeny != nil {
+				w.onDeny(string(m[1]))
+			}
+		}
+	}
+	return w.dst.Write(p)
 }
 
 func ExtractVersionTag(raw string) string {
@@ -570,9 +634,11 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	}
 
 	ver, tag := s.probeVersion(bin)
-	useRoot := runtime.GOOS == "android" && settings.AndroidUseRoot && !IsPrivileged() &&
+	skipRootRetry := settings.RawPrivChecked && !settings.RawPrivAvailable && strings.HasPrefix(settings.RawPrivReason, "root su unavailable:")
+	useRoot := runtime.GOOS == "android" && settings.AndroidUseRoot && !IsPrivileged() && !skipRootRetry &&
 		(cfg.Transport == "" || cfg.Transport == "auto" || cfg.Transport == "faketcp")
 	effectivePriv := IsPrivileged() || useRoot
+	skipRawProbe := !effectivePriv && settings.RawPrivChecked && !settings.RawPrivAvailable
 
 	autoFW := effectivePriv && cfg.Transport != "udp" && cfg.Transport != "xhttp"
 	fwBack := "auto"
@@ -596,10 +662,19 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		cmd = exec.Command("su", "-c", quoted)
 	} else {
 		cmd = exec.Command(bin, coreArgs...)
+		if skipRawProbe {
+			cmd.Env = append(os.Environ(),
+				"KOT_SKIP_RAW_PROBE=1",
+				"KOT_SKIP_RAW_PROBE_REASON="+settings.RawPrivReason,
+			)
+		}
 	}
 	HideCmdWindow(cmd)
 	attachParentDeathSignal(cmd)
-	w := s.logs.Writer("kot")
+	var w io.Writer = s.logs.Writer("kot")
+	if !effectivePriv && !skipRawProbe {
+		w = &privDetectWriter{dst: w, onDeny: s.recordRawPrivDenied}
+	}
 	cmd.Stdout = w
 	cmd.Stderr = w
 
@@ -685,6 +760,9 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	}(cmd, done)
 
 	if err := <-startCh; err != nil {
+		if useRoot {
+			s.recordRawPrivDenied("root su unavailable: " + err.Error())
+		}
 		s.mu.Lock()
 		s.state = StateError
 		s.lastErr = err.Error()
@@ -707,6 +785,8 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	modeDesc := "unprivileged"
 	if effectivePriv {
 		modeDesc = "privileged"
+	} else if skipRawProbe {
+		modeDesc = "unprivileged/cached"
 	}
 	s.logs.Add("kot", fmt.Sprintf("started %s %s (%s, endpoints=%d/%d, auto_fw=%v, PID=%d)", filepath.Base(bin), tag, modeDesc, activeCnt, len(cfg.Endpoints), autoFW, cmd.Process.Pid))
 
@@ -717,6 +797,12 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		s.mu.RUnlock()
 		if errMsg == "" {
 			errMsg = "kot 启动后立即退出，请查看实时日志"
+		}
+		if useRoot {
+			low := strings.ToLower(errMsg)
+			if strings.Contains(low, "permission denied") || strings.Contains(low, "not found") || strings.Contains(low, "exit status 1") || strings.Contains(low, "exit status 13") {
+				s.recordRawPrivDenied("root su unavailable: " + errMsg)
+			}
 		}
 		return errors.New(errMsg)
 	case <-time.After(350 * time.Millisecond):

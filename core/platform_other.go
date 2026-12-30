@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 )
 
@@ -38,19 +39,28 @@ func IsPrivileged() bool {
 	return os.Geteuid() == 0
 }
 
+var (
+	rootAvailOnce   sync.Once
+	rootAvailCached bool
+)
+
 func probeRootAvailable() bool {
-	if os.Geteuid() == 0 {
-		return true
-	}
-	for _, p := range []string{"/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su"} {
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			return true
+	rootAvailOnce.Do(func() {
+		if os.Geteuid() == 0 {
+			rootAvailCached = true
+			return
 		}
-	}
-	if _, err := exec.LookPath("su"); err == nil {
-		return true
-	}
-	return false
+		for _, p := range []string{"/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su"} {
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				rootAvailCached = true
+				return
+			}
+		}
+		if _, err := exec.LookPath("su"); err == nil {
+			rootAvailCached = true
+		}
+	})
+	return rootAvailCached
 }
 
 func DetectEnv() EnvInfo {

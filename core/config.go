@@ -530,6 +530,9 @@ type AppSettings struct {
 	AndroidDNS          string             `json:"android_dns"`
 	PreferSystemProxyOn bool               `json:"prefer_system_proxy"`
 	FakeIPMigrated      bool               `json:"fake_ip_migrated,omitempty"`
+	RawPrivChecked      bool               `json:"raw_priv_checked,omitempty"`
+	RawPrivAvailable    bool               `json:"raw_priv_available,omitempty"`
+	RawPrivReason       string             `json:"raw_priv_reason,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }

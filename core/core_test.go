@@ -505,3 +505,49 @@ func TestSingleActiveRuntimeConfigAndToggle(t *testing.T) {
 		t.Fatalf("expected [n1 n3] when n2 disabled, got %+v", selected)
 	}
 }
+
+func TestRawPrivCachePersistsAndResetsOnRootToggle(t *testing.T) {
+	dir := t.TempDir()
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	h := srv.routes()
+
+	var buf bytes.Buffer
+	w := &privDetectWriter{dst: &buf, onDeny: sup.recordRawPrivDenied}
+	_, _ = w.Write([]byte("2026/12/30 [node-a] Fake-TCP unavailable (AF_PACKET denied); using zero-privilege\n"))
+	_, _ = w.Write([]byte("2026/12/30 [node-b] Fake-TCP unavailable (other reason); using zero-privilege\n"))
+
+	ds := srv.Settings()
+	if !ds.RawPrivChecked || ds.RawPrivAvailable || ds.RawPrivReason != "AF_PACKET denied" {
+		t.Fatalf("expected cached denied reason in memory, got %+v", ds)
+	}
+	loaded, err := LoadAppSettings(dir)
+	if err != nil || !loaded.RawPrivChecked || loaded.RawPrivAvailable || loaded.RawPrivReason != "AF_PACKET denied" {
+		t.Fatalf("expected cached denied reason persisted in app.json, got %+v (err=%v)", loaded, err)
+	}
+
+	// Updating unrelated setting preserves cached privilege result.
+	dsPut := loaded
+	dsPut.RawPrivChecked = false
+	dsPut.RawPrivReason = ""
+	dsPut.DelayTestURL = "http://example.com/204"
+	b, _ := json.Marshal(dsPut)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(b)))
+	if rec.Code != http.StatusOK || !srv.Settings().RawPrivChecked || srv.Settings().RawPrivReason != "AF_PACKET denied" {
+		t.Fatalf("expected unrelated PUT /api/settings to preserve raw priv cache, got code=%d settings=%+v", rec.Code, srv.Settings())
+	}
+
+	// Toggling android_use_root clears cached privilege result so root can be re-probed.
+	dsPut.AndroidUseRoot = true
+	b2, _ := json.Marshal(dsPut)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(b2)))
+	if rec2.Code != http.StatusOK || srv.Settings().RawPrivChecked || srv.Settings().RawPrivReason != "" {
+		t.Fatalf("expected toggling android_use_root to clear raw priv cache, got code=%d settings=%+v", rec2.Code, srv.Settings())
+	}
+}
