@@ -6,10 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1335,31 +1339,146 @@ func (s *ControlServer) pingEndpoint(ctx context.Context, ep EndpointConfig, kc 
 		}
 	}
 
-	// Fallback: direct TCP connect probe to server address.
+	// Fallback when no live tunnel SRTT or per-endpoint proxy is available:
+	// 1. Prefer ICMP echo ping to measure true IP-layer RTT (bypasses corporate
+	//    transparent TCP proxies on :443/:8443 and local netsh TCP block rules).
+	// 2. If ICMP is blocked/unavailable, run TCP+TLS handshake and measure real
+	//    end-to-end TLS round-trip rather than trusting a ~2ms local TCP SYN-ACK.
 	host, port, ip, err := ParseServerHost(ep.ServerAddr)
 	if err != nil {
 		res.Error = err.Error()
 		s.setLatency(res)
 		return res
 	}
-	tgt := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	targetHost := host
 	if ip.IsValid() {
-		tgt = net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+		targetHost = ip.String()
 	}
+	if ms, ok := probeICMPPing(pctx, targetHost); ok {
+		res.OK = true
+		res.LatencyMs = ms
+		res.Method = "icmp"
+		s.setLatency(res)
+		return res
+	}
+
+	tgt := net.JoinHostPort(targetHost, strconv.Itoa(int(port)))
+	sni := strings.TrimSpace(kc.TLS.SNI)
+	if ep.TLS != nil && strings.TrimSpace(ep.TLS.SNI) != "" {
+		sni = strings.TrimSpace(ep.TLS.SNI)
+	}
+	if sni == "" {
+		sni = host
+	}
+	isPublic := !ip.IsValid() || (!ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast())
 	var dialer net.Dialer
 	start := time.Now()
 	conn, err := dialer.DialContext(pctx, "tcp", tgt)
-	res.LatencyMs = max(1, time.Since(start).Milliseconds())
-	res.Method = "tcp"
+	tcpMs := max(1, time.Since(start).Milliseconds())
 	if err != nil {
+		res.LatencyMs = tcpMs
+		res.Method = "tcp"
 		res.Error = err.Error()
 		s.setLatency(res)
 		return res
 	}
-	_ = conn.Close()
+	defer conn.Close()
+
+	tlsStart := time.Now()
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2", "http/1.1"},
+	})
+	tlsErr := tlsConn.HandshakeContext(pctx)
+	tlsMs := max(1, time.Since(tlsStart).Milliseconds())
+	_ = tlsConn.Close()
+
+	if tlsErr == nil {
+		res.OK = true
+		res.Method = "tls"
+		if isPublic && tcpMs < 15 && tlsMs >= 20 {
+			// Local transparent proxy terminated TCP SYN-ACK on LAN; TLS RTT is real.
+			res.LatencyMs = tlsMs
+		} else {
+			res.LatencyMs = max(tcpMs, tlsMs)
+		}
+		s.setLatency(res)
+		return res
+	}
+	errLow := strings.ToLower(tlsErr.Error())
+	isRemoteTLSAlert := strings.Contains(errLow, "remote error: tls:")
+	if isRemoteTLSAlert && (!isPublic || tlsMs >= 15) {
+		res.OK = true
+		res.Method = "tls-alert"
+		res.LatencyMs = max(tcpMs, tlsMs)
+		s.setLatency(res)
+		return res
+	}
+	if isPublic && tcpMs < 15 && tlsMs < 15 {
+		res.OK = false
+		res.Method = "tcp-tls"
+		res.LatencyMs = 0
+		res.Error = "端口被本地透明代理拦截（无法直连测速）"
+		s.setLatency(res)
+		return res
+	}
 	res.OK = true
+	res.Method = "tcp"
+	res.LatencyMs = tcpMs
 	s.setLatency(res)
 	return res
+}
+
+var pingRTTRe = regexp.MustCompile(`(?i)(?:time|时间|zeit|temps|tiempo|tempo)\s*([=<])\s*([0-9]+(?:[.,][0-9]+)?)\s*ms`)
+
+func parsePingOutputMs(output string) (int64, bool) {
+	m := pingRTTRe.FindStringSubmatch(output)
+	if len(m) < 3 {
+		return 0, false
+	}
+	numStr := strings.ReplaceAll(m[2], ",", ".")
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, false
+	}
+	ms := int64(math.Round(val))
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, true
+}
+
+func probeICMPPing(ctx context.Context, host string) (int64, bool) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return 0, false
+	}
+	icmpCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.CommandContext(icmpCtx, "ping", "-n", "1", "-w", "2000", host)
+	case "darwin":
+		if strings.Contains(host, ":") {
+			cmd = exec.CommandContext(icmpCtx, "ping6", "-c", "1", host)
+		} else {
+			cmd = exec.CommandContext(icmpCtx, "ping", "-c", "1", "-W", "2000", host)
+		}
+	default:
+		if strings.Contains(host, ":") {
+			cmd = exec.CommandContext(icmpCtx, "ping", "-6", "-c", "1", "-W", "2", host)
+		} else {
+			cmd = exec.CommandContext(icmpCtx, "ping", "-c", "1", "-W", "2", host)
+		}
+	}
+	HideCmdWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0, false
+	}
+	return parsePingOutputMs(string(out))
 }
 
 func (s *ControlServer) setLatency(r PingResult) {

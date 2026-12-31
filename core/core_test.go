@@ -621,3 +621,24 @@ func TestStopPersistsStoppedStateAcrossRestart(t *testing.T) {
 		t.Fatalf("explicit CLI -auto-start should still start core")
 	}
 }
+
+func TestParsePingOutputMs(t *testing.T) {
+	cases := []struct {
+		out  string
+		want int64
+		ok   bool
+	}{
+		{"Reply from 203.0.113.10: bytes=32 time=64ms TTL=54", 64, true},
+		{"来自 203.0.113.10 的回复: 字节=32 时间=172ms TTL=52", 172, true},
+		{"来自 127.0.0.1 的回复: 字节=32 时间<1ms TTL=128", 1, true},
+		{"64 bytes from 203.0.113.10: icmp_seq=1 ttl=54 time=38.6 ms", 39, true},
+		{"Request timed out.", 0, false},
+		{"请求超时。", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := parsePingOutputMs(tc.out)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("parsePingOutputMs(%q) = (%d, %v), want (%d, %v)", tc.out, got, ok, tc.want, tc.ok)
+		}
+	}
+}
