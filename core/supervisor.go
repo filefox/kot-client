@@ -967,6 +967,8 @@ func (s *Supervisor) Stop() error {
 	s.mu.Lock()
 	c := s.cmd
 	done := s.doneCh
+	wasPriv := s.asRoot
+	mixedAddr := s.actualMixedListen
 	s.desiredRunning = false
 	s.crashCount = 0
 	s.state = StateStopped
@@ -995,7 +997,10 @@ func (s *Supervisor) Stop() error {
 		} else {
 			_, _ = c.Process.Wait()
 		}
-		CleanupFirewallRules()
+		CleanupLocalSystemProxy(mixedAddr)
+		if wasPriv {
+			CleanupFirewallRules()
+		}
 	}
 	_ = os.Remove(s.pidFilePath())
 	return nil

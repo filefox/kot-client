@@ -92,6 +92,8 @@ func IsKotPID(_ int) bool { return true }
 
 func CleanupFirewallRules() {}
 
+func CleanupLocalSystemProxy(_ string) {}
+
 func RequestWindowsElevation(_ []string) (bool, bool, error) {
 	return false, false, nil
 }

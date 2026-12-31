@@ -5,15 +5,19 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const (
@@ -198,7 +202,21 @@ func findWinDivert() bool {
 	return false
 }
 
+var (
+	detectEnvMu     sync.Mutex
+	detectEnvCached EnvInfo
+	detectEnvAt     time.Time
+)
+
 func DetectEnv() EnvInfo {
+	detectEnvMu.Lock()
+	if !detectEnvAt.IsZero() && time.Since(detectEnvAt) < 30*time.Second {
+		v := detectEnvCached
+		detectEnvMu.Unlock()
+		return v
+	}
+	detectEnvMu.Unlock()
+
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
@@ -206,7 +224,7 @@ func DetectEnv() EnvInfo {
 	npcap := filepath.Join(sysRoot, "System32", "Npcap", "wpcap.dll")
 	_, err := os.Stat(npcap)
 	admin := IsPrivileged()
-	return EnvInfo{
+	env := EnvInfo{
 		OS:                "windows",
 		IsAdmin:           admin,
 		RootAvailable:     admin,
@@ -216,6 +234,11 @@ func DetectEnv() EnvInfo {
 		FirewallServiceOK: isServiceRunning("mpssvc"),
 		SysProxySupported: true,
 	}
+	detectEnvMu.Lock()
+	detectEnvCached = env
+	detectEnvAt = time.Now()
+	detectEnvMu.Unlock()
+	return env
 }
 
 func SignalTerminate(_ *os.Process) bool { return false }
@@ -236,19 +259,66 @@ func IsKotPID(pid int) bool {
 	return strings.Contains(low, `"kot.exe"`) || strings.Contains(low, `"kcp-over-tcp.exe"`)
 }
 
-// CleanupFirewallRules removes both kot* and legacy kcp-over-tcp* firewall rules on hard stop.
-func CleanupFirewallRules() {
-	ps := exec.Command(
-		"powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
-		`Get-NetFirewallRule -DisplayName 'kot*','kcp-over-tcp*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue`,
-	)
-	HideCmdWindow(ps)
-	if err := ps.Run(); err == nil {
+var (
+	modWininet             = windows.NewLazySystemDLL("wininet.dll")
+	procInternetSetOptionW = modWininet.NewProc("InternetSetOptionW")
+)
+
+const (
+	winInternetSettingsPath          = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	winInternetOptionRefresh         = 37
+	winInternetOptionSettingsChanged = 39
+)
+
+// CleanupLocalSystemProxy disables Windows ProxyEnable when it still points to
+// kot's local proxy address (e.g. after hard-killing kot.exe on Stop).
+func CleanupLocalSystemProxy(expectedAddr string) {
+	want := strings.TrimSpace(expectedAddr)
+	if want == "" {
 		return
 	}
-	for _, name := range []string{"kot-in", "kot-out", "kcp-over-tcp-in", "kcp-over-tcp-out"} {
-		cmd := exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name)
-		HideCmdWindow(cmd)
-		_ = cmd.Run()
+	if host, port, err := net.SplitHostPort(want); err == nil {
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			want = net.JoinHostPort("127.0.0.1", port)
+		}
 	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, winInternetSettingsPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return
+	}
+	defer k.Close()
+	en, _, errEn := k.GetIntegerValue("ProxyEnable")
+	srv, _, errSrv := k.GetStringValue("ProxyServer")
+	if errEn != nil || en == 0 || errSrv != nil {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(srv), want) {
+		return
+	}
+	if err := k.SetDWordValue("ProxyEnable", 0); err == nil {
+		_, _, _ = procInternetSetOptionW.Call(0, winInternetOptionSettingsChanged, 0, 0)
+		_, _, _ = procInternetSetOptionW.Call(0, winInternetOptionRefresh, 0, 0)
+	}
+}
+
+func buildFirewallCleanupNetshBatch() string {
+	var b strings.Builder
+	for _, name := range []string{"kot-in", "kot-out", "kcp-over-tcp-in", "kcp-over-tcp-out"} {
+		b.WriteString("advfirewall firewall delete rule name=")
+		b.WriteString(name)
+		b.WriteByte('\n')
+	}
+	b.WriteString("bye\n")
+	return b.String()
+}
+
+// CleanupFirewallRules removes both kot* and legacy kcp-over-tcp* firewall rules on hard stop
+// using a single fast netsh stdin batch (~80-150ms vs 5-12s for PowerShell NetSecurity).
+func CleanupFirewallRules() {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "netsh")
+	HideCmdWindow(cmd)
+	cmd.Stdin = strings.NewReader(buildFirewallCleanupNetshBatch())
+	_ = cmd.Run()
 }
