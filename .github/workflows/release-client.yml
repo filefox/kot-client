@@ -13,7 +13,7 @@ on:
       kot_ref:
         description: "filefox/kot branch, tag, or commit to bundle"
         required: false
-        default: "feat/v3.0"
+        default: "master"
       publish_release:
         description: "Create or overwrite GitHub Release for this version"
         type: boolean
@@ -68,10 +68,10 @@ jobs:
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
-          echo "kot_ref=${INPUT_KOT_REF:-feat/v3.0}" >> "$GITHUB_OUTPUT"
+          echo "kot_ref=${INPUT_KOT_REF:-master}" >> "$GITHUB_OUTPUT"
           echo "publish=${PUB}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved: version=${VER} semver=${SEMVER} kot_ref=${INPUT_KOT_REF:-feat/v3.0} publish=${PUB} prerelease=${PRE}"
+          echo "Resolved: version=${VER} semver=${SEMVER} kot_ref=${INPUT_KOT_REF:-master} publish=${PUB} prerelease=${PRE}"
 
   build-windows:
     name: Build Windows (amd64)

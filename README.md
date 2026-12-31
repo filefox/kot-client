@@ -1,6 +1,6 @@
 # kot-client
 
-基于 **Tauri v2** 构建的 **`kot v3.0.0`** 跨平台统一客户端（**Windows / Android / Linux / macOS**），全面拥抱 **`kot v3.0.0` 自主代理内核**（含最新 **Cloudflare 泛域名动态回源 XHTTP**），采用**本地构建 + 推送**流程（不使用 GitHub Actions）。
+基于 **Tauri v2** 构建的 **`kot v3.0.0`** 跨平台统一客户端（**Windows / macOS / Android / Linux**），全面拥抱 **`kot v3.0.0` 自主代理内核**（含 **Cloudflare 泛域名动态回源 XHTTP**、Clash Verge 风格分类分流规则库与 GeoIP 自动更新），支持通过 **GitHub Actions** 全平台自动化构建发布。
 
 ## 架构概览
 
@@ -25,8 +25,9 @@ kot-client/
     - **多泛域名列表 (`domains`)**：支持多账号防 `429` 自动故障转移、独立密钥/优选 IP 覆写及批量粘贴导入
   - 复用 `kot v3.0.0` 内置 **Mixed 入站**、**TUN**、**分流 DNS/FakeIP**、**协议嗅探**、**规则路由** 与 **信道感知负载均衡**
   - 支持 **PQ TLS 1.3 指纹**（Chrome 155 / Firefox 148 / Safari 26.3）、`stripe_conns`、`auto_tune`、`auto_fec`、`datagram`、`server_ports`、`kot://` 导入导出与 `/status.json` 实时遥测
-- **Windows 支持**：Tauri v2 WebView2 窗口 + 系统托盘、WinDivert/Npcap/管理员检测、`kot*` + 旧版 `kcp-over-tcp*` 防火墙清理、系统代理与可选 TUN
-- **Android 支持（免 Root 可用）**：`KotVpnService` 排除自身包名防环路，通过 `SCM_RIGHTS` + 轻量 gVisor 桥接直达 `127.0.0.1:7890` Mixed 入站；免 Root 可用 Tier-2/Tier-3，有 Root 可选启用 Tier-1 Fake-TCP；内置快捷设置瓷贴
+- **Windows 支持（已实测）**：Tauri v2 WebView2 窗口 + 系统托盘、自动 UAC 提权 / 免提权降级、WinDivert/Npcap/管理员检测、内置 Wintun 0.14.1 TUN、`kot*` + 旧版 `kcp-over-tcp*` 防火墙清理与系统代理托管
+- **macOS 支持（Apple Silicon 已实测）**：原生 `.app`/`.dmg`（arm64 & amd64）、菜单栏托盘与系统快捷键、通过 `launchd` 瞬态守护实现一键 TouchID/管理员提权、解锁 `/dev/bpf` Tier-1 Fake-TCP + `pf` 防 RST 与 `utun` TUN、自动托管 `networksetup` 系统代理与 `.app` 原地热更新
+- **Android 支持（已实测，免 Root 可用）**：`KotVpnService` 排除自身包名防环路，通过 `SCM_RIGHTS` + 轻量 gVisor 桥接直达 `127.0.0.1:7890` Mixed 入站；免 Root 可用 Tier-2/Tier-3，有 Root 可选启用 Tier-1 Fake-TCP；内置快捷设置瓷贴与移动端专属分流卡片 UI
 
 ## 本地构建指南（不使用 GitHub Actions）
 
