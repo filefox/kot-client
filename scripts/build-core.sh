@@ -13,32 +13,38 @@ if [ ! -d "$KOT_DIR/cmd/kot" ]; then
 fi
 
 TARGETS="${TARGETS:-android-arm64 windows-amd64}"
+KOT_COMMIT="$(git -C "$KOT_DIR" rev-parse --short HEAD 2>/dev/null || echo "")"
+CLIENT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo "")"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+KOT_LDFLAGS="-s -w -X main.commit=${KOT_COMMIT} -X main.buildDate=${BUILD_DATE}"
+CTL_LDFLAGS="-s -w -X main.commit=${CLIENT_COMMIT} -X main.buildDate=${BUILD_DATE}"
 
 build_windows() {
   mkdir -p "$BIN_DIR"
-  echo "==> Building kot.exe (windows/amd64)"
-  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/kot.exe" ./cmd/kot)
-  echo "==> Building kotctl.exe (windows/amd64)"
-  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/kotctl.exe" .)
+  echo "==> Building kot.exe (windows/amd64, commit=${KOT_COMMIT})"
+  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$KOT_LDFLAGS" -o "$BIN_DIR/kot.exe" ./cmd/kot)
+  echo "==> Building kotctl.exe (windows/amd64, commit=${CLIENT_COMMIT})"
+  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$CTL_LDFLAGS" -o "$BIN_DIR/kotctl.exe" .)
   ls -lh "$BIN_DIR/kot.exe" "$BIN_DIR/kotctl.exe"
 }
 
 build_linux() {
+  local arch="${1:-amd64}"
   mkdir -p "$BIN_DIR"
-  echo "==> Building kot (linux/amd64)"
-  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/kot" ./cmd/kot)
-  echo "==> Building kotctl (linux/amd64)"
-  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/kotctl" .)
+  echo "==> Building kot (linux/$arch, commit=${KOT_COMMIT})"
+  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="$KOT_LDFLAGS" -o "$BIN_DIR/kot" ./cmd/kot)
+  echo "==> Building kotctl (linux/$arch, commit=${CLIENT_COMMIT})"
+  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="$CTL_LDFLAGS" -o "$BIN_DIR/kotctl" .)
   ls -lh "$BIN_DIR/kot" "$BIN_DIR/kotctl"
 }
 
 build_macos() {
   local arch="${1:-arm64}"
   mkdir -p "$BIN_DIR"
-  echo "==> Building kot (darwin/$arch)"
-  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/kot" ./cmd/kot)
-  echo "==> Building kotctl (darwin/$arch)"
-  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/kotctl" .)
+  echo "==> Building kot (darwin/$arch, commit=${KOT_COMMIT})"
+  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="$KOT_LDFLAGS" -o "$BIN_DIR/kot" ./cmd/kot)
+  echo "==> Building kotctl (darwin/$arch, commit=${CLIENT_COMMIT})"
+  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="$CTL_LDFLAGS" -o "$BIN_DIR/kotctl" .)
   ls -lh "$BIN_DIR/kot" "$BIN_DIR/kotctl"
 }
 
@@ -48,20 +54,21 @@ build_android() {
   local goarch="$3"
   local out_dir="$JNILIBS/$abi"
   mkdir -p "$out_dir"
-  echo "==> Building libkot.so ($abi / $goos/$goarch)"
-  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out_dir/libkot.so" ./cmd/kot)
-  echo "==> Building libkotctl.so ($abi / $goos/$goarch)"
-  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$out_dir/libkotctl.so" .)
+  echo "==> Building libkot.so ($abi / $goos/$goarch, commit=${KOT_COMMIT})"
+  (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$KOT_LDFLAGS" -o "$out_dir/libkot.so" ./cmd/kot)
+  echo "==> Building libkotctl.so ($abi / $goos/$goarch, commit=${CLIENT_COMMIT})"
+  (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="$CTL_LDFLAGS" -o "$out_dir/libkotctl.so" .)
   ls -lh "$out_dir/libkot.so" "$out_dir/libkotctl.so"
 }
 
 for t in $TARGETS; do
   case "$t" in
-    windows-amd64) build_windows ;;
-    linux-amd64)   build_linux ;;
-    darwin-arm64)  build_macos arm64 ;;
-    darwin-amd64)  build_macos amd64 ;;
-    android-arm64) build_android "arm64-v8a" "android" "arm64" ;;
+    windows-amd64)  build_windows ;;
+    linux-amd64)    build_linux amd64 ;;
+    linux-arm64)    build_linux arm64 ;;
+    darwin-arm64)   build_macos arm64 ;;
+    darwin-amd64)   build_macos amd64 ;;
+    android-arm64)  build_android "arm64-v8a" "android" "arm64" ;;
     android-x86_64) build_android "x86_64" "linux" "amd64" ;;
     *) echo "Unknown target: $t" >&2; exit 1 ;;
   esac

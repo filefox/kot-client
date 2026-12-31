@@ -50,7 +50,17 @@ fn find_desktop_bin(app: &tauri::AppHandle, name: &str) -> Option<PathBuf> {
 fn spawn_kotctl(app: &tauri::AppHandle, api_listen: &str) -> Option<Child> {
     let kotctl = find_desktop_bin(app, "kotctl")?;
     let mut cmd = Command::new(&kotctl);
-    cmd.args(["-listen", api_listen]);
+    cmd.args([
+        "-listen",
+        api_listen,
+        "-app-version",
+        env!("CARGO_PKG_VERSION"),
+        "-app-pid",
+        &std::process::id().to_string(),
+    ]);
+    if let Ok(cur_exe) = std::env::current_exe() {
+        cmd.args(["-app-bin", &cur_exe.to_string_lossy()]);
+    }
     if let Some(kot) = find_desktop_bin(app, "kot") {
         cmd.args(["-kot-bin", &kot.to_string_lossy()]);
     }
@@ -99,6 +109,55 @@ fn update_tray_speed(_app: tauri::AppHandle, _rx_bps: f64, _tx_bps: f64, _runnin
     tray::update_speed(&_app, _rx_bps, _tx_bps, _running);
 }
 
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        if let Some(state) = app.try_state::<DaemonState>() {
+            if let Ok(mut guard) = state.child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("unsupported URL scheme".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -106,7 +165,9 @@ pub fn run() {
             get_runtime_info,
             android_vpn_start,
             android_vpn_stop,
-            update_tray_speed
+            update_tray_speed,
+            exit_app,
+            open_external_url
         ]);
 
     #[cfg(desktop)]

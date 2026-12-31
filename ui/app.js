@@ -40,6 +40,14 @@
   let lastGroupsSig = "";
   let lastMobSelSig = "";
   let lastScoresSig = "";
+  let updateState = null;
+  let updatePollTimer = null;
+  let autoApplyTimer = null;
+  let autoApplySeconds = 0;
+  let autoApplyTarget = "";
+  let autoApplyDismissedVer = "";
+  let androidPromptedVer = "";
+  let lastBannersSig = "";
 
   // Live speed sparkline history (30 samples)
   const MAX_PTS = 30;
@@ -292,7 +300,57 @@
     else if (core.is_legacy_core || core.update_recommended) banners.push(`<div class="banner warn">当前核心为旧版 ${esc(core.version_tag || "legacy")}，建议升级至 <strong>kot ${esc(core.recommended_version)}</strong>。</div>`);
     if (env.os === "windows" && !env.is_admin && cs.transport === "faketcp") banners.push(`<div class="banner warn">Windows Fake-TCP 需要管理员权限与 WinDivert/Npcap，切换「自动 T1→T3」可免特权回退。</div>`);
     if (env.os === "android" && !env.root_available && cs.transport === "faketcp") banners.push(`<div class="banner info">当前设备无 Root，建议切换「自动 T1→T3」或「T2 UDP-H3」。</div>`);
-    $("banners").innerHTML = banners.join("");
+
+    // Update notification / auto-update banner
+    const upd = state.update || updateState;
+    if (upd) {
+      updateState = upd;
+      renderUpdatePanel();
+      const cli = upd.client;
+      const cor = upd.core;
+      if (upd.state === "downloading" || upd.state === "verifying") {
+        banners.push(`<div class="banner info"><span>${esc(upd.message || "正在下载更新...")} <strong class="mono">${upd.progress || 0}%</strong></span></div>`);
+      } else if (upd.state === "ready" && upd.downloaded_version) {
+        const tgt = upd.active_target || "client";
+        if (upd.auto_apply_ready && autoApplyDismissedVer !== upd.downloaded_version) {
+          scheduleAutoApply(upd);
+        }
+        const countdownTxt = autoApplyTimer ? `（${autoApplySeconds} 秒后自动更新）` : "";
+        banners.push(`<div class="banner info">
+          <span>新版本 <strong>${esc(upd.downloaded_version)}</strong> 已下载并完成 SHA256 校验${esc(countdownTxt)}</span>
+          <span class="banner-actions">
+            <button class="btn btn-primary btn-sm" data-upd-apply="${esc(tgt)}">立即安装</button>
+            <button class="btn btn-ghost btn-sm" data-upd-cancel-auto="${esc(upd.downloaded_version)}">暂不更新</button>
+          </span>
+        </div>`);
+      } else if (cli?.update_available && !cli.ignored) {
+        banners.push(`<div class="banner info">
+          <span>发现客户端新版本 <strong>${esc(cli.latest_version)}</strong>（当前 ${esc(cli.current_version)}）</span>
+          <span class="banner-actions">
+            ${cli.can_auto_apply ? `<button class="btn btn-primary btn-sm" data-upd-start="client">立即更新</button>` : ""}
+            ${cli.release_url ? `<button class="btn btn-secondary btn-sm" data-upd-open="${esc(cli.release_url)}">查看发布</button>` : ""}
+            <button class="btn btn-ghost btn-sm" data-upd-ignore="${esc(cli.latest_version)}">忽略</button>
+          </span>
+        </div>`);
+      } else if (cor?.update_available && upd.can_self_update_core && cor.can_auto_apply) {
+        banners.push(`<div class="banner info">
+          <span>发现 kot 内核新版本 <strong>${esc(cor.latest_version)}</strong>（当前 ${esc(cor.current_version)}）</span>
+          <span class="banner-actions">
+            <button class="btn btn-primary btn-sm" data-upd-start="core">热更新内核</button>
+          </span>
+        </div>`);
+      }
+    }
+    const bannersHTML = banners.join("");
+    if (bannersHTML !== lastBannersSig) {
+      lastBannersSig = bannersHTML;
+      $("banners").innerHTML = bannersHTML;
+      $("banners").querySelectorAll("[data-upd-start]").forEach((b) => b.onclick = () => startUpdate(b.dataset.updStart));
+      $("banners").querySelectorAll("[data-upd-apply]").forEach((b) => b.onclick = () => applyUpdate(b.dataset.updApply));
+      $("banners").querySelectorAll("[data-upd-ignore]").forEach((b) => b.onclick = () => ignoreUpdate(b.dataset.updIgnore));
+      $("banners").querySelectorAll("[data-upd-open]").forEach((b) => b.onclick = () => openExternal(b.dataset.updOpen));
+      $("banners").querySelectorAll("[data-upd-cancel-auto]").forEach((b) => b.onclick = () => cancelAutoApply(b.dataset.updCancelAuto));
+    }
 
     // Telemetry lookup
     const telMap = {};
@@ -793,6 +851,10 @@
         $("and-mtu").value = ds.android_vpn_mtu || 1500;
         $("and-per-app-mode").value = ds.android_per_app_mode || "all";
         $("and-per-app-pkgs").value = (ds.android_per_app_pkgs || []).join("\n");
+        $("set-auto-check-update").checked = ds.auto_check_update !== false;
+        $("set-auto-update").checked = ds.auto_update !== false;
+        $("set-include-prerelease").checked = ds.include_prerelease !== false;
+        $("set-update-mirror").value = ds.update_mirror_url || "";
       }
       if (document.activeElement !== $("raw-yaml-editor")) $("raw-yaml-editor").value = kotRaw;
       loadRuleSubscriptions();
@@ -1236,6 +1298,10 @@
       android_vpn_mtu: intOrZero($("and-mtu").value) || 1500,
       android_per_app_mode: $("and-per-app-mode").value,
       android_per_app_pkgs: $("and-per-app-pkgs").value.split("\n").map((s) => s.trim()).filter(Boolean),
+      auto_check_update: $("set-auto-check-update").checked,
+      auto_update: $("set-auto-update").checked,
+      include_prerelease: $("set-include-prerelease").checked,
+      update_mirror_url: $("set-update-mirror").value.trim(),
     });
     const host = ds.allow_lan ? "0.0.0.0" : "127.0.0.1";
     const port = intOrZero($("set-mixed-port").value) || 7890;
@@ -1351,6 +1417,261 @@
     } catch { toast("复制失败", "err"); }
   };
   $("btn-clear-logs").onclick = async () => { await api("/api/logs/clear", { method: "POST" }); logEntries = []; renderLogs(); };
+
+  // Auto-Updater UI & Flow
+  function openExternal(url) {
+    if (!url) return;
+    if (window.KotAndroid?.openUrl) {
+      try { window.KotAndroid.openUrl(url); return; } catch {}
+    }
+    tauriInvoke("open_external_url", { url }).catch(() => window.open(url, "_blank"));
+  }
+
+  function cancelAutoApply(ver) {
+    if (autoApplyTimer) { clearInterval(autoApplyTimer); autoApplyTimer = null; }
+    autoApplySeconds = 0;
+    if (ver) autoApplyDismissedVer = ver;
+    lastBannersSig = "";
+    renderStatus();
+    toast("已取消本次自动更新，可随时在「设置」中安装");
+  }
+
+  function scheduleAutoApply(upd) {
+    if (!upd || upd.state !== "ready" || !upd.downloaded_version) return;
+    const ver = upd.downloaded_version;
+    if (autoApplyDismissedVer === ver) return;
+    if (platformName === "android") {
+      if (androidPromptedVer === ver) return;
+      androidPromptedVer = ver;
+      applyUpdate("client");
+      return;
+    }
+    if (autoApplyTimer) return;
+    autoApplyTarget = upd.active_target || "client";
+    autoApplySeconds = 5;
+    autoApplyTimer = setInterval(() => {
+      autoApplySeconds -= 1;
+      lastBannersSig = "";
+      if (autoApplySeconds <= 0) {
+        clearInterval(autoApplyTimer);
+        autoApplyTimer = null;
+        applyUpdate(autoApplyTarget);
+      } else {
+        renderStatus();
+      }
+    }, 1000);
+  }
+
+  function renderUpdatePanel() {
+    const upd = updateState || state?.update;
+    const curCli = upd?.client?.current_version || state?.client_version || "v0.4.0";
+    const curCore = upd?.core?.current_version || state?.core?.version_tag || "v3.0.0";
+    const pill = $("upd-state-pill");
+    if (pill) {
+      const labelMap = {
+        idle: "已是最新",
+        checking: "检查中...",
+        available: "有新版本",
+        downloading: "下载中",
+        verifying: "校验中",
+        ready: "待安装",
+        applying: "安装中",
+        applied: "已更新",
+        error: "检查失败",
+      };
+      const clsMap = {
+        idle: "ok",
+        available: "warn",
+        downloading: "warn",
+        verifying: "warn",
+        ready: "ok",
+        applying: "warn",
+        applied: "ok",
+        error: "err",
+      };
+      pill.textContent = labelMap[upd?.state] || "未检查";
+      pill.className = `pill ${clsMap[upd?.state] || ""}`;
+    }
+
+    const cli = upd?.client;
+    if ($("upd-client-ver")) {
+      const latestTxt = cli?.latest_version ? `最新 ${cli.latest_version}${cli.prerelease ? " (预览)" : ""}` : "最新 -";
+      $("upd-client-ver").textContent = `当前 ${curCli} · ${latestTxt}`;
+    }
+    const btnCli = $("btn-update-client");
+    if (btnCli) {
+      const showCli = !!(cli && cli.update_available && cli.can_auto_apply);
+      btnCli.classList.toggle("hidden", !showCli);
+      const isReadyCli = upd?.state === "ready" && upd?.active_target === "client";
+      btnCli.textContent = isReadyCli ? "立即安装" : "立即更新";
+      btnCli.disabled = upd?.state === "downloading" || upd?.state === "verifying" || upd?.state === "applying";
+    }
+    const btnCliRel = $("btn-open-client-release");
+    if (btnCliRel) {
+      btnCliRel.classList.toggle("hidden", !cli?.release_url);
+      btnCliRel.onclick = () => openExternal(cli?.release_url);
+    }
+
+    const cor = upd?.core;
+    if ($("upd-core-ver")) {
+      const latestTxt = cor?.latest_version ? `最新 ${cor.latest_version}${cor.prerelease ? " (预览)" : ""}` : "最新 -";
+      $("upd-core-ver").textContent = `当前 ${curCore} · ${latestTxt}`;
+    }
+    const btnCore = $("btn-update-core");
+    if (btnCore) {
+      const showCore = !!(cor && cor.update_available && upd?.can_self_update_core && cor.can_auto_apply);
+      btnCore.classList.toggle("hidden", !showCore);
+      btnCore.disabled = upd?.state === "downloading" || upd?.state === "verifying" || upd?.state === "applying";
+    }
+    const btnCoreRel = $("btn-open-core-release");
+    if (btnCoreRel) {
+      btnCoreRel.classList.toggle("hidden", !cor?.release_url);
+      btnCoreRel.onclick = () => openExternal(cor?.release_url);
+    }
+
+    const progWrap = $("upd-progress-wrap");
+    if (progWrap) {
+      const showProg = upd && (upd.state === "downloading" || upd.state === "verifying" || upd.state === "ready" || upd.state === "applying" || upd.state === "error");
+      progWrap.classList.toggle("hidden", !showProg);
+      if (showProg) {
+        const sizeInfo = upd.total_bytes > 0 ? ` (${fmtBytes(upd.downloaded_bytes || 0)} / ${fmtBytes(upd.total_bytes)})` : "";
+        $("upd-progress-msg").textContent = (upd.error || upd.message || "") + (upd.state === "downloading" ? sizeInfo : "");
+        $("upd-progress-pct").textContent = `${upd.progress || 0}%`;
+        $("upd-progress-bar").style.width = `${Math.max(0, Math.min(100, upd.progress || 0))}%`;
+      }
+    }
+
+    const notesWrap = $("upd-notes-wrap");
+    const notesTxt = (cli?.update_available && cli.release_notes) || (cor?.update_available && cor.release_notes) || "";
+    if (notesWrap) {
+      notesWrap.classList.toggle("hidden", !notesTxt);
+      if (notesTxt) $("upd-notes-text").textContent = notesTxt;
+    }
+
+    if ($("upd-last-checked")) {
+      $("upd-last-checked").textContent = upd?.last_checked ? `上次检查：${upd.last_checked}` : "上次检查：尚未检查";
+    }
+  }
+
+  async function checkUpdate(manual = true) {
+    const btn = $("btn-check-update");
+    if (btn) { btn.disabled = true; btn.textContent = "检查中..."; }
+    try {
+      const incPre = $("set-include-prerelease")?.checked;
+      const r = await api("/api/update/check", { method: "POST", body: { include_prerelease: incPre } });
+      updateState = r.status;
+      if (state) state.update = r.status;
+      renderUpdatePanel();
+      renderStatus();
+      if (manual) {
+        if (r.status?.client?.update_available) toast(`发现新版本 ${r.status.client.latest_version}`);
+        else if (r.status?.core?.update_available && r.status?.can_self_update_core) toast(`发现 kot 内核新版 ${r.status.core.latest_version}`);
+        else toast("当前已是最新版本");
+      }
+    } catch (e) {
+      if (manual) toast(e.message, "err");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "立即检查更新"; }
+    }
+  }
+
+  async function startUpdate(target = "client") {
+    if (updateState?.state === "ready" && updateState?.active_target === target) {
+      return applyUpdate(target);
+    }
+    try {
+      toast(`开始下载 ${target === "core" ? "kot 内核" : "新版客户端"}...`);
+      const r = await api("/api/update/download", { method: "POST", body: { target, async: true } });
+      updateState = r.status;
+      renderUpdatePanel();
+      if (updatePollTimer) clearInterval(updatePollTimer);
+      updatePollTimer = setInterval(async () => {
+        try {
+          const st = await api("/api/update/status");
+          updateState = st;
+          if (state) state.update = st;
+          renderUpdatePanel();
+          renderStatus();
+          if (st.state === "ready") {
+            clearInterval(updatePollTimer);
+            updatePollTimer = null;
+            await applyUpdate(target);
+          } else if (st.state === "error" || st.state === "idle") {
+            clearInterval(updatePollTimer);
+            updatePollTimer = null;
+            if (st.error) toast(st.error, "err");
+          }
+        } catch {}
+      }, 500);
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function applyUpdate(target = "client") {
+    if (autoApplyTimer) { clearInterval(autoApplyTimer); autoApplyTimer = null; }
+    try {
+      const res = await api("/api/update/apply", { method: "POST", body: { target } });
+      if (res.action === "android_install_apk") {
+        if (window.KotAndroid?.installApk) {
+          const r = window.KotAndroid.installApk(res.apk_path);
+          if (r === "need_permission") {
+            toast("请授予「安装未知应用」权限，授权后将自动继续安装");
+          } else if (r && r.startsWith("error:")) {
+            toast(r.slice(6), "err");
+          } else {
+            toast("已调起系统安装器");
+          }
+        } else {
+          toast("APK 已下载：" + res.apk_path);
+        }
+      } else if (res.action === "exit_and_relaunch") {
+        toast("更新已准备就绪，即将退出并自动重启...");
+        setTimeout(() => {
+          tauriInvoke("exit_app").catch(() => {});
+        }, 600);
+      } else {
+        toast(res.message || "更新已应用");
+        await refreshStatus();
+      }
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  }
+
+  async function ignoreUpdate(ver) {
+    if (!ver) return;
+    try {
+      await api("/api/update/ignore", { method: "POST", body: { version: ver } });
+      autoApplyDismissedVer = ver;
+      if (autoApplyTimer) { clearInterval(autoApplyTimer); autoApplyTimer = null; }
+      toast(`已忽略版本 ${ver}`);
+      await refreshStatus();
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  $("btn-check-update").onclick = () => checkUpdate(true);
+  $("btn-update-client").onclick = () => startUpdate("client");
+  $("btn-update-core").onclick = () => startUpdate("core");
+  $("btn-save-update-prefs").onclick = async () => {
+    const ds = Object.assign({}, state?.settings || {}, {
+      auto_check_update: $("set-auto-check-update").checked,
+      auto_update: $("set-auto-update").checked,
+      include_prerelease: $("set-include-prerelease").checked,
+      update_mirror_url: $("set-update-mirror").value.trim(),
+    });
+    try {
+      await api("/api/settings", { method: "PUT", body: ds });
+      toast("更新偏好已保存");
+      refreshStatus();
+    } catch (e) { toast(e.message, "err"); }
+  };
+  window.__kotCheckUpdateFromTray = () => {
+    switchTab("settings");
+    document.querySelectorAll("#settings-subtabs .subtab").forEach((x) => x.classList.toggle("active", x.dataset.subtab === "general"));
+    document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === "subtab-general"));
+    checkUpdate(true);
+  };
 
   // Boot (adaptive polling + pause when app is backgrounded)
   (async () => {

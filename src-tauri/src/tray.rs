@@ -111,8 +111,9 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let speed_item = MenuItem::with_id(app, "speed", "已停止 · 待机", false, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let show = MenuItem::with_id(app, "show", "打开 kot", true, None::<&str>)?;
+    let check_upd = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&speed_item, &sep, &show, &quit])?;
+    let menu = Menu::with_items(app, &[&speed_item, &sep, &show, &check_upd, &quit])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -122,6 +123,13 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
+                }
+            }
+            "check_update" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                    let _ = w.eval("window.__kotCheckUpdateFromTray && window.__kotCheckUpdateFromTray()");
                 }
             }
             "quit" => {

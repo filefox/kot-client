@@ -122,6 +122,7 @@ type KotConfig struct {
 	PSK                string              `yaml:"psk,omitempty" json:"psk,omitempty"`
 	Cipher             string              `yaml:"cipher,omitempty" json:"cipher,omitempty"`
 	Interface          string              `yaml:"interface,omitempty" json:"interface,omitempty"`
+	OutboundInterface  string              `yaml:"outbound_interface,omitempty" json:"outbound_interface,omitempty"`
 	LocalIP            string              `yaml:"local_ip,omitempty" json:"local_ip,omitempty"`
 	GatewayMAC         string              `yaml:"gateway_mac,omitempty" json:"gateway_mac,omitempty"`
 	VerifyChecksum     *bool               `yaml:"verify_checksum,omitempty" json:"verify_checksum,omitempty"`
@@ -533,9 +534,29 @@ type AppSettings struct {
 	RawPrivChecked      bool               `json:"raw_priv_checked,omitempty"`
 	RawPrivAvailable    bool               `json:"raw_priv_available,omitempty"`
 	RawPrivReason       string             `json:"raw_priv_reason,omitempty"`
+	AutoCheckUpdate     *bool              `json:"auto_check_update,omitempty"`
+	AutoUpdate          *bool              `json:"auto_update,omitempty"`
+	IncludePrerelease   *bool              `json:"include_prerelease,omitempty"`
+	IgnoredVersion      string             `json:"ignored_version,omitempty"`
+	UpdateMirrorURL     string             `json:"update_mirror_url,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func (s AppSettings) IsAutoCheckUpdate() bool {
+	return s.AutoCheckUpdate == nil || *s.AutoCheckUpdate
+}
+
+func (s AppSettings) IsAutoUpdate() bool {
+	return s.AutoUpdate == nil || *s.AutoUpdate
+}
+
+func (s AppSettings) IsIncludePrerelease() bool {
+	if s.IncludePrerelease != nil {
+		return *s.IncludePrerelease
+	}
+	return strings.Contains(version, "-") || strings.HasPrefix(strings.TrimPrefix(version, "v"), "0.")
+}
 
 func (s AppSettings) IsSingleActiveMode() bool {
 	if s.SingleActiveMode != nil {
@@ -567,6 +588,9 @@ func DefaultAppSettings(dataDir string) AppSettings {
 		AndroidBypassLAN:  true,
 		AndroidVPNMTU:     1500,
 		AndroidDNS:        "223.5.5.5,119.29.29.29",
+		AutoCheckUpdate:   boolPtr(true),
+		AutoUpdate:        boolPtr(true),
+		IncludePrerelease: boolPtr(strings.Contains(version, "-") || strings.HasPrefix(strings.TrimPrefix(version, "v"), "0.")),
 	}
 }
 
@@ -607,6 +631,18 @@ func (s *AppSettings) Normalize(dataDir string) {
 	if strings.TrimSpace(s.AndroidDNS) == "" {
 		s.AndroidDNS = def.AndroidDNS
 	}
+	if s.AutoCheckUpdate == nil {
+		s.AutoCheckUpdate = boolPtr(true)
+	}
+	if s.AutoUpdate == nil {
+		s.AutoUpdate = boolPtr(true)
+	}
+	if s.IncludePrerelease == nil {
+		v := strings.Contains(version, "-") || strings.HasPrefix(strings.TrimPrefix(version, "v"), "0.")
+		s.IncludePrerelease = &v
+	}
+	s.IgnoredVersion = strings.TrimSpace(s.IgnoredVersion)
+	s.UpdateMirrorURL = strings.TrimSpace(s.UpdateMirrorURL)
 }
 
 func LoadAppSettings(dataDir string) (AppSettings, error) {
@@ -717,6 +753,7 @@ func (c *KotConfig) Normalize() {
 		c.Transport = "auto"
 	}
 	c.Interface = strings.TrimSpace(c.Interface)
+	c.OutboundInterface = strings.TrimSpace(c.OutboundInterface)
 	c.LocalIP = strings.TrimSpace(c.LocalIP)
 	c.GatewayMAC = strings.TrimSpace(c.GatewayMAC)
 	if c.VerifyChecksum == nil {

@@ -1,6 +1,7 @@
 package io.github.filefox.kot
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import java.io.File
 
@@ -40,12 +41,15 @@ object KotDaemonController {
         val tunSock = tunSocketFile(context)
         if (tunSock.exists()) tunSock.delete()
 
+        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "arm64-v8a"
         val cmd = mutableListOf(
             kotctl.absolutePath,
             "-data-dir", dir.absolutePath,
             "-listen", "127.0.0.1:$API_PORT",
             "-tun-sock", tunSock.absolutePath,
             "-tun-mtu", "1500",
+            "-app-version", BuildConfig.VERSION_NAME,
+            "-android-abi", primaryAbi,
         )
         if (kot.exists()) {
             cmd.add("-kot-bin")
@@ -55,6 +59,7 @@ object KotDaemonController {
             val pb = ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
+            pb.environment()["SSL_CERT_DIR"] = "/apex/com.android.conscrypt/cacerts:/system/etc/security/cacerts"
             val proc = pb.start()
             daemonProcess = proc
             // Drain stdout/stderr continuously so the 64 KB pipe buffer never fills and deadlocks kotctl.

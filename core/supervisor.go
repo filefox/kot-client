@@ -27,8 +27,9 @@ const (
 )
 
 var (
-	semverRe          = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
-	fakeTCPUnavailRe  = regexp.MustCompile(`Fake-TCP unavailable \(([^)]+)\)`)
+	semverRe         = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
+	semverFullRe     = regexp.MustCompile(`v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?`)
+	fakeTCPUnavailRe = regexp.MustCompile(`Fake-TCP unavailable \(([^)]+)\)`)
 )
 
 type CoreStatus struct {
@@ -131,6 +132,7 @@ type Supervisor struct {
 	verPath    string
 	verMtime   int64
 	verSize    int64
+	bundledBin string
 }
 
 func NewSupervisor(dataDir string, logs *LogBuffer) *Supervisor {
@@ -140,6 +142,24 @@ func NewSupervisor(dataDir string, logs *LogBuffer) *Supervisor {
 		state:   StateStopped,
 		httpCli: &http.Client{Timeout: 1200 * time.Millisecond},
 	}
+}
+
+func (s *Supervisor) SetBundledBinary(path string) {
+	s.mu.Lock()
+	s.bundledBin = strings.TrimSpace(path)
+	s.mu.Unlock()
+}
+
+func (s *Supervisor) ClearVersionCache() {
+	s.verCacheMu.Lock()
+	s.verPath = ""
+	s.verMtime = 0
+	s.verSize = 0
+	s.verCacheMu.Unlock()
+	s.mu.Lock()
+	s.version = ""
+	s.versionTag = ""
+	s.mu.Unlock()
 }
 
 func (s *Supervisor) SetOnRawPrivCached(fn func(avail bool, reason string)) {
@@ -203,43 +223,38 @@ func (w *privDetectWriter) Write(p []byte) (int, error) {
 }
 
 func ExtractVersionTag(raw string) string {
+	// Match full semver including optional prerelease (e.g. v3.0.0-demo)
+	m := semverFullRe.FindString(raw)
+	if m != "" {
+		return m
+	}
 	return semverRe.FindString(raw)
 }
 
-func parseSemver(v string) (int, int, int, bool) {
-	m := semverRe.FindStringSubmatch(v)
-	if len(m) != 4 {
-		return 0, 0, 0, false
-	}
-	maj, err1 := strconv.Atoi(m[1])
-	min, err2 := strconv.Atoi(m[2])
-	pat, err3 := strconv.Atoi(m[3])
-	if err1 != nil || err2 != nil || err3 != nil {
-		return 0, 0, 0, false
-	}
-	return maj, min, pat, true
-}
-
 func IsOlderVersion(cur, want string) bool {
-	cMaj, cMin, cPat, ok1 := parseSemver(cur)
-	wMaj, wMin, wPat, ok2 := parseSemver(want)
-	if !ok1 || !ok2 {
+	if strings.TrimSpace(cur) == "" || strings.TrimSpace(want) == "" {
 		return false
 	}
-	if cMaj != wMaj {
-		return cMaj < wMaj
+	return compareSemver(cur, want) < 0
+}
+
+func isLegacyBinName(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	return strings.Contains(base, "kcp-over-tcp") || strings.Contains(base, "kcpovertcp")
+}
+
+func (s *Supervisor) ManagedCoreBinaryPath() string {
+	name := "kot"
+	if runtime.GOOS == "windows" {
+		name = "kot.exe"
 	}
-	if cMin != wMin {
-		return cMin < wMin
-	}
-	return cPat < wPat
+	return filepath.Join(s.dataDir, "bin", name)
 }
 
 func (s *Supervisor) FindBinary(override string) (string, bool) {
 	if p := strings.TrimSpace(override); p != "" {
 		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
-			legacy := strings.Contains(strings.ToLower(filepath.Base(p)), "kcp-over-tcp")
-			return p, legacy
+			return p, isLegacyBinName(p)
 		}
 		return "", false
 	}
@@ -252,11 +267,61 @@ func (s *Supervisor) FindBinary(override string) (string, bool) {
 	default:
 		names = []string{"kot", "libkot.so", "kcp-over-tcp"}
 	}
-	var dirs []string
-	if exe, err := os.Executable(); err == nil {
-		d := filepath.Dir(exe)
-		dirs = append(dirs, d, filepath.Join(d, "bin"), filepath.Join(d, "binaries"))
+
+	// Locate bundled binary (explicit -kot-bin flag or next to kotctl executable).
+	var bundled string
+	s.mu.RLock()
+	hint := s.bundledBin
+	s.mu.RUnlock()
+	if hint != "" {
+		if fi, err := os.Stat(hint); err == nil && !fi.IsDir() {
+			bundled = hint
+		}
 	}
+	if bundled == "" {
+		if exe, err := os.Executable(); err == nil {
+			d := filepath.Dir(exe)
+			for _, dir := range []string{d, filepath.Join(d, "bin"), filepath.Join(d, "binaries")} {
+				for _, n := range names {
+					cand := filepath.Join(dir, n)
+					if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+						bundled = cand
+						break
+					}
+				}
+				if bundled != "" {
+					break
+				}
+			}
+		}
+	}
+
+	// On desktop, check if a newer user-updated core binary exists in <dataDir>/bin/.
+	if runtime.GOOS != "android" {
+		managed := s.ManagedCoreBinaryPath()
+		if mfi, merr := os.Stat(managed); merr == nil && !mfi.IsDir() {
+			if bundled == "" {
+				return managed, false
+			}
+			// Compare versions (and mtime on tie) so an older managed binary never shadows a newer full-app upgrade.
+			_, mTag := s.probeVersionRaw(managed)
+			_, bTag := s.probeVersionRaw(bundled)
+			cmp := compareSemver(mTag, bTag)
+			if cmp > 0 {
+				return managed, false
+			}
+			if cmp == 0 {
+				if bfi, berr := os.Stat(bundled); berr == nil && mfi.ModTime().After(bfi.ModTime()) {
+					return managed, false
+				}
+			}
+		}
+	}
+	if bundled != "" {
+		return bundled, isLegacyBinName(bundled)
+	}
+
+	var dirs []string
 	dirs = append(dirs, filepath.Join(s.dataDir, "bin"), s.dataDir)
 	if runtime.GOOS == "windows" {
 		pd := os.Getenv("ProgramData")
@@ -269,16 +334,37 @@ func (s *Supervisor) FindBinary(override string) (string, bool) {
 		for _, n := range names {
 			cand := filepath.Join(d, n)
 			if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-				return cand, strings.Contains(strings.ToLower(n), "kcp-over-tcp") || strings.Contains(strings.ToLower(n), "kcpovertcp")
+				return cand, isLegacyBinName(cand)
 			}
 		}
 	}
 	for _, n := range names {
 		if p, err := exec.LookPath(n); err == nil {
-			return p, strings.Contains(strings.ToLower(n), "kcp-over-tcp")
+			return p, isLegacyBinName(p)
 		}
 	}
 	return "", false
+}
+
+func (s *Supervisor) probeVersionRaw(bin string) (string, string) {
+	if bin == "" {
+		return "", ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "version")
+	HideCmdWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		cmd2 := exec.CommandContext(ctx, bin, "--version")
+		HideCmdWindow(cmd2)
+		out, err = cmd2.Output()
+		if err != nil {
+			return "", ""
+		}
+	}
+	ver := strings.TrimSpace(string(out))
+	return ver, ExtractVersionTag(ver)
 }
 
 func (s *Supervisor) probeVersion(bin string) (string, string) {

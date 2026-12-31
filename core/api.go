@@ -38,6 +38,7 @@ type ControlServer struct {
 	logs      *LogBuffer
 	sup       *Supervisor
 	tunBridge *TunBridge
+	updater   *Updater
 
 	mu        sync.RWMutex
 	settings  AppSettings
@@ -83,7 +84,34 @@ func NewControlServer(dataDir, listen, token, version string, logs *LogBuffer, s
 			cs.mu.Unlock()
 		})
 	}
+	cs.updater = NewUpdater(UpdaterOptions{
+		DataDir:       dataDir,
+		ClientVersion: version,
+	}, logs, sup, cs.Settings, func() string {
+		cfg, _ := cs.KotConfig()
+		if sup != nil {
+			return sup.ActualMixedListen(cfg.Mixed.Listen)
+		}
+		return cfg.Mixed.Listen
+	}, cs.SaveSettingsDirect)
 	return cs, nil
+}
+
+func (s *ControlServer) SetUpdater(u *Updater) {
+	if u != nil {
+		s.updater = u
+	}
+}
+
+func (s *ControlServer) SaveSettingsDirect(ds AppSettings) error {
+	ds.Normalize(s.dataDir)
+	if err := SaveAppSettings(s.dataDir, ds); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.settings = ds
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *ControlServer) Settings() AppSettings {
@@ -159,6 +187,12 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/rules/import-clash", s.handleImportClashRules)
 	mux.HandleFunc("/api/rules/subscriptions", s.handleRuleSubscriptions)
 	mux.HandleFunc("/api/rules/subscriptions/update", s.handleRuleSubscriptionsUpdate)
+
+	mux.HandleFunc("/api/update/status", s.handleUpdateStatus)
+	mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
+	mux.HandleFunc("/api/update/download", s.handleUpdateDownload)
+	mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
+	mux.HandleFunc("/api/update/ignore", s.handleUpdateIgnore)
 	return mux
 }
 
@@ -239,16 +273,23 @@ func (s *ControlServer) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		tunActive = true
 	}
 
+	var updSnap *UpdateStatusSnapshot
+	if s.updater != nil {
+		st := s.updater.Status()
+		updSnap = &st
+	}
 	cfDomains := kc.XHTTP.CFDynamic.ResolvedDomains()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":       s.version,
-		"data_dir":      s.dataDir,
-		"config_exists": exists,
-		"env":           DetectEnv(),
-		"core":          coreSt,
-		"telemetry":     tel,
-		"tun_active":    tunActive,
-		"settings":      ds,
+		"version":        s.version,
+		"client_version": version,
+		"data_dir":       s.dataDir,
+		"config_exists":  exists,
+		"env":            DetectEnv(),
+		"core":           coreSt,
+		"telemetry":      tel,
+		"tun_active":     tunActive,
+		"settings":       ds,
+		"update":         updSnap,
 		"config_summary": map[string]any{
 			"mode":               kc.Routing.Mode,
 			"balancer":           kc.Routing.Balancer,
@@ -1782,6 +1823,154 @@ func (s *ControlServer) handleCFProbe(w http.ResponseWriter, r *http.Request) {
 		return results[i].LatencyMs < results[j].LatencyMs
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (s *ControlServer) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.updater == nil {
+		writeErr(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updater.Status())
+}
+
+func (s *ControlServer) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.updater == nil {
+		writeErr(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	var body struct {
+		IncludePrerelease *bool `json:"include_prerelease,omitempty"`
+	}
+	_ = decodeJSON(r, &body)
+	snap, err := s.updater.Check(r.Context(), body.IncludePrerelease)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"status": snap,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": snap,
+	})
+}
+
+func (s *ControlServer) handleUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.updater == nil {
+		writeErr(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	var body struct {
+		Target string `json:"target"` // client | core
+		Async  bool   `json:"async"`
+	}
+	_ = decodeJSON(r, &body)
+	target := strings.ToLower(strings.TrimSpace(body.Target))
+	if target != "core" {
+		target = "client"
+	}
+	if body.Async {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			_, _ = s.updater.Download(ctx, target, false)
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":     true,
+			"status": s.updater.Status(),
+		})
+		return
+	}
+	snap, err := s.updater.Download(r.Context(), target, false)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"status": snap,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": snap,
+	})
+}
+
+func (s *ControlServer) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if s.updater == nil {
+		writeErr(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	var body struct {
+		Target string `json:"target"` // client | core
+	}
+	_ = decodeJSON(r, &body)
+	target := strings.ToLower(strings.TrimSpace(body.Target))
+	if target != "core" {
+		target = "client"
+	}
+	res, err := s.updater.Apply(r.Context(), target)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"status": s.updater.Status(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *ControlServer) handleUpdateIgnore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ds := s.Settings()
+	ds.IgnoredVersion = strings.TrimSpace(body.Version)
+	if err := s.SaveSettingsDirect(ds); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.updater != nil {
+		s.updater.mu.Lock()
+		if s.updater.snap.Client != nil {
+			s.updater.snap.Client.Ignored = ds.IgnoredVersion != "" && strings.EqualFold(ds.IgnoredVersion, s.updater.snap.Client.LatestVersion)
+			if s.updater.snap.Client.Ignored {
+				s.updater.snap.AutoApplyReady = false
+			}
+		}
+		s.updater.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"ignored_version": ds.IgnoredVersion,
+	})
 }
 
 func errMsg(err error) string {

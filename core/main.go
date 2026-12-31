@@ -9,15 +9,24 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 )
 
-var version = "v0.3.0"
+var (
+	version   = "v0.4.0"
+	commit    = ""
+	buildDate = ""
+)
 
 func main() {
 	dataDir := flag.String("data-dir", DefaultDataDir(), "kot-client data/config directory")
 	listen := flag.String("listen", "127.0.0.1:18082", "local control HTTP API listen address")
-	kotBin := flag.String("kot-bin", "", "explicit path to kot core binary (kot / kot.exe / libkot.so)")
+	kotBin := flag.String("kot-bin", "", "bundled path to kot core binary (kot / kot.exe / libkot.so)")
+	appBin := flag.String("app-bin", "", "path to desktop GUI executable for in-place self-update")
+	appPID := flag.Int("app-pid", 0, "PID of desktop GUI parent process for self-update handoff")
+	appVer := flag.String("app-version", "", "optional client app version override (e.g. from Android BuildConfig)")
+	androidABI := flag.String("android-abi", "", "optional Android primary ABI (e.g. arm64-v8a / x86_64)")
 	token := flag.String("token", "", "optional bearer/X-Kot-Token for control HTTP API")
 	tunSock := flag.String("tun-sock", "", "optional Unix socket path for Android VpnService TUN fd bridge")
 	tunMTU := flag.Int("tun-mtu", 1500, "MTU for Android gVisor TUN bridge")
@@ -26,6 +35,12 @@ func main() {
 
 	if *token == "" {
 		*token = os.Getenv("KOT_CTL_TOKEN")
+	}
+	if v := strings.TrimSpace(*appVer); v != "" {
+		if !strings.HasPrefix(v, "v") && parseSemverTag(v).valid {
+			v = "v" + v
+		}
+		version = v
 	}
 
 	absDir, err := filepath.Abs(*dataDir)
@@ -36,12 +51,23 @@ func main() {
 
 	logs := NewLogBuffer(1500)
 	sup := NewSupervisor(*dataDir, logs)
+	if strings.TrimSpace(*kotBin) != "" {
+		sup.SetBundledBinary(*kotBin)
+	}
 
 	ds, _ := LoadAppSettings(*dataDir)
 	setAndroidDNSServers(ds.AndroidDNS)
-	if *kotBin != "" && ds.KotBinaryPath != *kotBin {
-		ds.KotBinaryPath = *kotBin
-		_ = SaveAppSettings(*dataDir, ds)
+	// Migrate legacy KotBinaryPath that was previously auto-populated from -kot-bin:
+	// if it matches the bundled path or no longer exists on disk, clear it so managed
+	// core updates in <dataDir>/bin/ take precedence automatically.
+	if ds.KotBinaryPath != "" {
+		if ds.KotBinaryPath == strings.TrimSpace(*kotBin) {
+			ds.KotBinaryPath = ""
+			_ = SaveAppSettings(*dataDir, ds)
+		} else if _, serr := os.Stat(ds.KotBinaryPath); serr != nil {
+			ds.KotBinaryPath = ""
+			_ = SaveAppSettings(*dataDir, ds)
+		}
 	}
 	kc, _, exists, _ := LoadKotConfig(ds.KotConfigPath)
 	if (runtime.GOOS == "android" || runtime.GOOS == "ios") && !ds.FakeIPMigrated {
@@ -60,11 +86,27 @@ func main() {
 		tunBridge = NewTunBridge(*tunSock, *tunMTU, kc.Mixed.Listen, logs)
 	}
 
-	verStr := fmt.Sprintf("kotctl %s (%s/%s)", version, runtime.GOOS, runtime.GOARCH)
+	meta := runtime.GOOS + "/" + runtime.GOARCH
+	if c := strings.TrimSpace(commit); c != "" {
+		meta += ", commit " + c
+	}
+	verStr := fmt.Sprintf("kotctl %s (%s)", version, meta)
 	srv, err := NewControlServer(*dataDir, *listen, *token, verStr, logs, sup, tunBridge)
 	if err != nil {
 		log.Fatalf("init control server failed: %v", err)
 	}
+
+	updater := NewUpdater(UpdaterOptions{
+		DataDir:       *dataDir,
+		ClientVersion: version,
+		AppBin:        *appBin,
+		AppPID:        *appPID,
+		AndroidABI:    *androidABI,
+	}, logs, sup, srv.Settings, func() string {
+		cfg, _ := srv.KotConfig()
+		return sup.ActualMixedListen(cfg.Mixed.Listen)
+	}, srv.SaveSettingsDirect)
+	srv.SetUpdater(updater)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -73,6 +115,8 @@ func main() {
 		log.Fatalf("start control API on %s failed: %v", *listen, err)
 	}
 	logs.Add("kotctl", fmt.Sprintf("%s ready on http://%s (data=%s)", verStr, srv.Addr().String(), *dataDir))
+
+	updater.StartBackground(ctx)
 
 	if tunBridge != nil {
 		if err := tunBridge.StartListener(ctx); err != nil {

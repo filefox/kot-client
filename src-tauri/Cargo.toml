@@ -1,6 +1,6 @@
 [package]
 name = "kot-client"
-version = "0.3.0"
+version = "0.4.0"
 description = "Cross-platform Tauri v2 client for kot v3.0.0"
 authors = ["filefox"]
 license = "MPL-2.0"

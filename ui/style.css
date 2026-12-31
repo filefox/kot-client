@@ -379,6 +379,29 @@ body.light .log-line.stats { color: #0369a1; }
 .nodes-table td, .nodes-table th { padding: 8px 8px; }
 .table tr.disabled-node-row { opacity: 0.55; }
 
+/* Auto-Updater */
+.banner-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.update-grid { display: flex; flex-direction: column; gap: 8px; }
+.update-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 12px; border-radius: var(--radius-sm);
+  background: var(--bg-input); border: 1px solid var(--border);
+}
+.update-title { font-weight: 650; font-size: 13px; margin-bottom: 2px; }
+.update-progress-wrap {
+  margin-top: 10px; padding: 10px 12px; border-radius: var(--radius-sm);
+  background: var(--bg-input); border: 1px solid var(--border);
+}
+.update-progress-meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; margin-bottom: 6px; }
+.update-progress-track { height: 7px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.update-progress-bar { height: 100%; background: linear-gradient(90deg, var(--primary), var(--success)); transition: width 0.2s ease; }
+.update-notes {
+  margin: 8px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
+  background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+
 .mobile-hero { display: none; }
 .android-only { display: none; }
 body.platform-android .android-only { display: flex; }

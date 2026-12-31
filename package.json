@@ -1,6 +1,6 @@
 {
   "name": "kot-client",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Cross-platform Tauri v2 client for kot v3.0.0 (Windows, Android, Linux, macOS)",
   "license": "MPL-2.0",
