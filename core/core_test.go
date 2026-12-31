@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -622,23 +625,29 @@ func TestStopPersistsStoppedStateAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestParsePingOutputMs(t *testing.T) {
-	cases := []struct {
-		out  string
-		want int64
-		ok   bool
-	}{
-		{"Reply from 203.0.113.10: bytes=32 time=64ms TTL=54", 64, true},
-		{"来自 203.0.113.10 的回复: 字节=32 时间=172ms TTL=52", 172, true},
-		{"来自 127.0.0.1 的回复: 字节=32 时间<1ms TTL=128", 1, true},
-		{"64 bytes from 203.0.113.10: icmp_seq=1 ttl=54 time=38.6 ms", 39, true},
-		{"Request timed out.", 0, false},
-		{"请求超时。", 0, false},
-	}
-	for _, tc := range cases {
-		got, ok := parsePingOutputMs(tc.out)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("parsePingOutputMs(%q) = (%d, %v), want (%d, %v)", tc.out, got, ok, tc.want, tc.ok)
+func TestProbeViaRunningKotDelay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/delay" {
+			http.NotFound(w, r)
+			return
 		}
+		if got := r.URL.Query().Get("name"); got != "jp-node" {
+			t.Errorf("unexpected name query: %q", got)
+		}
+		if got := r.URL.Query().Get("url"); got != "http://cp.cloudflare.com/generate_204" {
+			t.Errorf("unexpected url query: %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"name":"jp-node","delay":87,"latency_ms":87,"status_code":204,"transport":"faketcp-l2"}`))
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	res, ok := probeViaRunningKotDelay(context.Background(), addr, "jp-node", "http://cp.cloudflare.com/generate_204", 5*time.Second)
+	if !ok || !res.OK {
+		t.Fatalf("expected handled OK result, got ok=%v res=%+v", ok, res)
+	}
+	if res.LatencyMs != 87 || res.StatusCode != 204 || res.Method != "http:faketcp-l2" {
+		t.Fatalf("unexpected probe result: %+v", res)
 	}
 }

@@ -6,14 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
-	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1262,19 +1259,250 @@ func (s *ControlServer) handleInterfaces(w http.ResponseWriter, _ *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"interfaces": ListNetworkInterfaces()})
 }
 
-func (s *ControlServer) pingEndpoint(ctx context.Context, ep EndpointConfig, kc KotConfig) PingResult {
-	res := PingResult{Name: ep.Name, CheckedAt: time.Now().Format(time.RFC3339)}
-	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+type kotDelayProbeResp struct {
+	OK         bool   `json:"ok"`
+	Name       string `json:"name"`
+	Delay      int64  `json:"delay"`
+	LatencyMs  int64  `json:"latency_ms"`
+	StatusCode int    `json:"status_code,omitempty"`
+	Transport  string `json:"transport,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
 
-	// Prefer live telemetry SRTT when kot v3.0.0 is running!
+func (s *ControlServer) delayTestURL() string {
+	u := strings.TrimSpace(s.Settings().DelayTestURL)
+	if u == "" {
+		return "http://cp.cloudflare.com/generate_204"
+	}
+	return u
+}
+
+// probeViaRunningKotDelay executes a Clash-Verge-style real HTTP URLTest via
+// the running kot core's /delay endpoint (through that node's live tunnel).
+func probeViaRunningKotDelay(ctx context.Context, providerAddr, epName, testURL string, timeout time.Duration) (PingResult, bool) {
+	res := PingResult{Name: epName, CheckedAt: time.Now().Format(time.RFC3339)}
+	addr := normalizeLoopbackAddr(providerAddr)
+	if addr == "" {
+		return res, false
+	}
+	q := url.Values{}
+	q.Set("name", epName)
+	q.Set("url", testURL)
+	q.Set("timeout", strconv.Itoa(int(timeout.Milliseconds())))
+	reqURL := fmt.Sprintf("http://%s/delay?%s", addr, q.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return res, false
+	}
+	cli := &http.Client{
+		Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true},
+		Timeout:   timeout + 2*time.Second,
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return res, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// Older kot binary without /delay support.
+		return res, false
+	}
+	if resp.StatusCode != http.StatusOK {
+		return res, false
+	}
+	var payload kotDelayProbeResp
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&payload); err != nil {
+		return res, false
+	}
+	if strings.Contains(strings.ToLower(payload.Error), "not found in running kot") {
+		return res, false
+	}
+	ms := payload.LatencyMs
+	if ms == 0 {
+		ms = payload.Delay
+	}
+	res.OK = payload.OK
+	res.LatencyMs = ms
+	res.StatusCode = payload.StatusCode
+	res.Error = payload.Error
+	if payload.Transport != "" {
+		res.Method = "http:" + payload.Transport
+	} else {
+		res.Method = "http-urltest"
+	}
+	return res, true
+}
+
+// probeViaKotCLI executes a one-shot `kot probe` subprocess that establishes
+// real kot proxy tunnels and performs real HTTP GET URLTests for one or more
+// endpoints (used for disabled nodes or when the kot core is stopped).
+func (s *ControlServer) probeViaKotCLI(ctx context.Context, eps []EndpointConfig, kc KotConfig, testURL string, timeout time.Duration) map[string]PingResult {
+	out := make(map[string]PingResult, len(eps))
+	if len(eps) == 0 {
+		return out
+	}
+	now := time.Now().Format(time.RFC3339)
+	failAll := func(msg string) map[string]PingResult {
+		for _, ep := range eps {
+			out[ep.Name] = PingResult{Name: ep.Name, OK: false, Method: "http-urltest", Error: msg, CheckedAt: now}
+		}
+		return out
+	}
+
+	bin, _ := s.sup.FindBinary(s.Settings().KotBinaryPath)
+	if bin == "" {
+		return failAll("未找到 kot 核心二进制")
+	}
+
+	// Build minimal temporary client YAML containing only the requested endpoints.
+	probeCfg := kc
+	probeCfg.Mode = "client"
+	probeCfg.Mixed = MixedConfig{}
+	probeCfg.SysProxy = SysProxyConfig{}
+	probeCfg.TUN = TUNConfig{}
+	probeCfg.TProxy = TProxyConfig{}
+	probeCfg.DNS = DNSConfig{}
+	probeCfg.ClashProvider = ClashProviderConfig{}
+	probeCfg.Endpoints = make([]EndpointConfig, len(eps))
+	for i, ep := range eps {
+		cp := ep
+		cp.HTTP = nil
+		cp.SOCKS5 = nil
+		cp.VLESS = nil
+		cp.Forward = nil
+		probeCfg.Endpoints[i] = cp
+	}
+
+	tmpFile, err := os.CreateTemp(s.dataDir, "kot-probe-*.yaml")
+	if err != nil {
+		return failAll("创建测速配置失败: " + err.Error())
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpPath)
+
+	if _, err := SaveKotConfig(tmpPath, probeCfg); err != nil {
+		return failAll("写入测速配置失败: " + err.Error())
+	}
+
+	pctx, cancel := context.WithTimeout(ctx, timeout+4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, bin, "probe",
+		"-c", tmpPath,
+		"--url", testURL,
+		"--timeout", timeout.String(),
+	)
+	HideCmdWindow(cmd)
+	rawOut, err := cmd.Output()
+	if err != nil {
+		errText := err.Error()
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			errText = strings.TrimSpace(string(ee.Stderr))
+		}
+		return failAll("代理测速失败: " + errText)
+	}
+
+	var parsed []kotDelayProbeResp
+	if err := json.Unmarshal(rawOut, &parsed); err != nil {
+		return failAll("解析测速结果失败: " + err.Error())
+	}
+	for _, r := range parsed {
+		ms := r.LatencyMs
+		if ms == 0 {
+			ms = r.Delay
+		}
+		method := "http-urltest"
+		if r.Transport != "" {
+			method = "http:" + r.Transport
+		}
+		out[r.Name] = PingResult{
+			Name:       r.Name,
+			OK:         r.OK,
+			LatencyMs:  ms,
+			Method:     method,
+			StatusCode: r.StatusCode,
+			Error:      r.Error,
+			CheckedAt:  now,
+		}
+	}
+	for _, ep := range eps {
+		if _, ok := out[ep.Name]; !ok {
+			out[ep.Name] = PingResult{Name: ep.Name, OK: false, Method: "http-urltest", Error: "未返回测速结果", CheckedAt: now}
+		}
+	}
+	return out
+}
+
+func (s *ControlServer) pingEndpoint(ctx context.Context, ep EndpointConfig, kc KotConfig) PingResult {
+	const probeTimeout = 8 * time.Second
+	pctx, cancel := context.WithTimeout(ctx, probeTimeout+2*time.Second)
+	defer cancel()
+	testURL := s.delayTestURL()
+
+	// 1. Clash-Verge-style real HTTP URLTest via running kot core's /delay API.
 	if s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning {
-		if tel := s.sup.FetchTelemetry(s.sup.ActualProviderListen(kc.ClashProvider.Listen)); tel != nil {
-			for _, est := range tel.Endpoints {
-				if est.Name == ep.Name && est.HealthySlots > 0 && est.SRTTMs > 0 {
-					res.OK = true
-					res.LatencyMs = int64(est.SRTTMs)
-					res.Method = "srtt:" + est.Transport
+		providerAddr := s.sup.ActualProviderListen(kc.ClashProvider.Listen)
+		if res, handled := probeViaRunningKotDelay(pctx, providerAddr, ep.Name, testURL, probeTimeout); handled {
+			s.setLatency(res)
+			return res
+		}
+	}
+
+	// 2. If this endpoint exposes a dedicated local HTTP/SOCKS5 inbound while running, probe through it.
+	if s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning {
+		if ep.HTTP != nil && ep.HTTP.Listen != "" {
+			res := PingResult{Name: ep.Name, CheckedAt: time.Now().Format(time.RFC3339)}
+			u := &url.URL{Scheme: "http", Host: ep.HTTP.Listen}
+			if ep.HTTP.Username != "" {
+				u.User = url.UserPassword(ep.HTTP.Username, ep.HTTP.Password)
+			}
+			tr := &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true}
+			defer tr.CloseIdleConnections()
+			cli := &http.Client{Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+			req, _ := http.NewRequestWithContext(pctx, http.MethodGet, testURL, nil)
+			start := time.Now()
+			resp, err := cli.Do(req)
+			res.LatencyMs = max(1, time.Since(start).Milliseconds())
+			res.Method = "http-proxy"
+			if err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+				_ = resp.Body.Close()
+				res.StatusCode = resp.StatusCode
+				res.OK = resp.StatusCode < 500
+				if !res.OK {
+					res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+				}
+				s.setLatency(res)
+				return res
+			}
+		}
+		if ep.SOCKS5 != nil && ep.SOCKS5.Listen != "" {
+			res := PingResult{Name: ep.Name, CheckedAt: time.Now().Format(time.RFC3339)}
+			var auth *proxy.Auth
+			if ep.SOCKS5.Username != "" {
+				auth = &proxy.Auth{User: ep.SOCKS5.Username, Password: ep.SOCKS5.Password}
+			}
+			d, derr := proxy.SOCKS5("tcp", ep.SOCKS5.Listen, auth, proxy.Direct)
+			if derr == nil {
+				tr := &http.Transport{
+					DisableKeepAlives: true,
+					DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+						return d.Dial(network, addr)
+					},
+				}
+				defer tr.CloseIdleConnections()
+				cli := &http.Client{Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+				req, _ := http.NewRequestWithContext(pctx, http.MethodGet, testURL, nil)
+				start := time.Now()
+				resp, err := cli.Do(req)
+				res.LatencyMs = max(1, time.Since(start).Milliseconds())
+				res.Method = "socks5-proxy"
+				if err == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+					_ = resp.Body.Close()
+					res.StatusCode = resp.StatusCode
+					res.OK = resp.StatusCode < 500
 					s.setLatency(res)
 					return res
 				}
@@ -1282,203 +1510,11 @@ func (s *ControlServer) pingEndpoint(ctx context.Context, ep EndpointConfig, kc 
 		}
 	}
 
-	// Next try local HTTP/SOCKS5 inbound if present on this endpoint.
-	if ep.HTTP != nil && ep.HTTP.Listen != "" {
-		u := &url.URL{Scheme: "http", Host: ep.HTTP.Listen}
-		if ep.HTTP.Username != "" {
-			u.User = url.UserPassword(ep.HTTP.Username, ep.HTTP.Password)
-		}
-		tr := &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true}
-		defer tr.CloseIdleConnections()
-		cli := &http.Client{Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-		req, _ := http.NewRequestWithContext(pctx, http.MethodGet, s.Settings().DelayTestURL, nil)
-		start := time.Now()
-		resp, err := cli.Do(req)
-		res.LatencyMs = max(1, time.Since(start).Milliseconds())
-		res.Method = "http-proxy"
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-			_ = resp.Body.Close()
-			res.StatusCode = resp.StatusCode
-			res.OK = resp.StatusCode < 500
-			if !res.OK {
-				res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			s.setLatency(res)
-			return res
-		}
-	}
-	if ep.SOCKS5 != nil && ep.SOCKS5.Listen != "" {
-		var auth *proxy.Auth
-		if ep.SOCKS5.Username != "" {
-			auth = &proxy.Auth{User: ep.SOCKS5.Username, Password: ep.SOCKS5.Password}
-		}
-		d, derr := proxy.SOCKS5("tcp", ep.SOCKS5.Listen, auth, proxy.Direct)
-		if derr == nil {
-			tr := &http.Transport{
-				DisableKeepAlives: true,
-				DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
-					return d.Dial(network, addr)
-				},
-			}
-			defer tr.CloseIdleConnections()
-			cli := &http.Client{Transport: tr, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
-			req, _ := http.NewRequestWithContext(pctx, http.MethodGet, s.Settings().DelayTestURL, nil)
-			start := time.Now()
-			resp, err := cli.Do(req)
-			res.LatencyMs = max(1, time.Since(start).Milliseconds())
-			res.Method = "socks5-proxy"
-			if err == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-				_ = resp.Body.Close()
-				res.StatusCode = resp.StatusCode
-				res.OK = resp.StatusCode < 500
-				s.setLatency(res)
-				return res
-			}
-		}
-	}
-
-	// Fallback when no live tunnel SRTT or per-endpoint proxy is available:
-	// 1. Prefer ICMP echo ping to measure true IP-layer RTT (bypasses corporate
-	//    transparent TCP proxies on :443/:8443 and local netsh TCP block rules).
-	// 2. If ICMP is blocked/unavailable, run TCP+TLS handshake and measure real
-	//    end-to-end TLS round-trip rather than trusting a ~2ms local TCP SYN-ACK.
-	host, port, ip, err := ParseServerHost(ep.ServerAddr)
-	if err != nil {
-		res.Error = err.Error()
-		s.setLatency(res)
-		return res
-	}
-	targetHost := host
-	if ip.IsValid() {
-		targetHost = ip.String()
-	}
-	if ms, ok := probeICMPPing(pctx, targetHost); ok {
-		res.OK = true
-		res.LatencyMs = ms
-		res.Method = "icmp"
-		s.setLatency(res)
-		return res
-	}
-
-	tgt := net.JoinHostPort(targetHost, strconv.Itoa(int(port)))
-	sni := strings.TrimSpace(kc.TLS.SNI)
-	if ep.TLS != nil && strings.TrimSpace(ep.TLS.SNI) != "" {
-		sni = strings.TrimSpace(ep.TLS.SNI)
-	}
-	if sni == "" {
-		sni = host
-	}
-	isPublic := !ip.IsValid() || (!ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast())
-	var dialer net.Dialer
-	start := time.Now()
-	conn, err := dialer.DialContext(pctx, "tcp", tgt)
-	tcpMs := max(1, time.Since(start).Milliseconds())
-	if err != nil {
-		res.LatencyMs = tcpMs
-		res.Method = "tcp"
-		res.Error = err.Error()
-		s.setLatency(res)
-		return res
-	}
-	defer conn.Close()
-
-	tlsStart := time.Now()
-	tlsConn := tls.Client(conn, &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2", "http/1.1"},
-	})
-	tlsErr := tlsConn.HandshakeContext(pctx)
-	tlsMs := max(1, time.Since(tlsStart).Milliseconds())
-	_ = tlsConn.Close()
-
-	if tlsErr == nil {
-		res.OK = true
-		res.Method = "tls"
-		if isPublic && tcpMs < 15 && tlsMs >= 20 {
-			// Local transparent proxy terminated TCP SYN-ACK on LAN; TLS RTT is real.
-			res.LatencyMs = tlsMs
-		} else {
-			res.LatencyMs = max(tcpMs, tlsMs)
-		}
-		s.setLatency(res)
-		return res
-	}
-	errLow := strings.ToLower(tlsErr.Error())
-	isRemoteTLSAlert := strings.Contains(errLow, "remote error: tls:")
-	if isRemoteTLSAlert && (!isPublic || tlsMs >= 15) {
-		res.OK = true
-		res.Method = "tls-alert"
-		res.LatencyMs = max(tcpMs, tlsMs)
-		s.setLatency(res)
-		return res
-	}
-	if isPublic && tcpMs < 15 && tlsMs < 15 {
-		res.OK = false
-		res.Method = "tcp-tls"
-		res.LatencyMs = 0
-		res.Error = "端口被本地透明代理拦截（无法直连测速）"
-		s.setLatency(res)
-		return res
-	}
-	res.OK = true
-	res.Method = "tcp"
-	res.LatencyMs = tcpMs
+	// 3. Disabled node or core stopped: run real HTTP URLTest via one-shot `kot probe`.
+	batch := s.probeViaKotCLI(pctx, []EndpointConfig{ep}, kc, testURL, probeTimeout)
+	res := batch[ep.Name]
 	s.setLatency(res)
 	return res
-}
-
-var pingRTTRe = regexp.MustCompile(`(?i)(?:time|时间|zeit|temps|tiempo|tempo)\s*([=<])\s*([0-9]+(?:[.,][0-9]+)?)\s*ms`)
-
-func parsePingOutputMs(output string) (int64, bool) {
-	m := pingRTTRe.FindStringSubmatch(output)
-	if len(m) < 3 {
-		return 0, false
-	}
-	numStr := strings.ReplaceAll(m[2], ",", ".")
-	val, err := strconv.ParseFloat(numStr, 64)
-	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
-		return 0, false
-	}
-	ms := int64(math.Round(val))
-	if ms < 1 {
-		ms = 1
-	}
-	return ms, true
-}
-
-func probeICMPPing(ctx context.Context, host string) (int64, bool) {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return 0, false
-	}
-	icmpCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.CommandContext(icmpCtx, "ping", "-n", "1", "-w", "2000", host)
-	case "darwin":
-		if strings.Contains(host, ":") {
-			cmd = exec.CommandContext(icmpCtx, "ping6", "-c", "1", host)
-		} else {
-			cmd = exec.CommandContext(icmpCtx, "ping", "-c", "1", "-W", "2000", host)
-		}
-	default:
-		if strings.Contains(host, ":") {
-			cmd = exec.CommandContext(icmpCtx, "ping", "-6", "-c", "1", "-W", "2", host)
-		} else {
-			cmd = exec.CommandContext(icmpCtx, "ping", "-c", "1", "-W", "2", host)
-		}
-	}
-	HideCmdWindow(cmd)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return 0, false
-	}
-	return parsePingOutputMs(string(out))
 }
 
 func (s *ControlServer) setLatency(r PingResult) {
@@ -1504,19 +1540,82 @@ func (s *ControlServer) handlePing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *ControlServer) handlePingAll(w http.ResponseWriter, r *http.Request) {
+	const probeTimeout = 8 * time.Second
 	kc, _ := s.KotConfig()
 	results := make([]PingResult, len(kc.Endpoints))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for i, ep := range kc.Endpoints {
-		wg.Add(1)
-		go func(idx int, e EndpointConfig) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[idx] = s.pingEndpoint(r.Context(), e, kc)
-		}(i, ep)
+	if len(kc.Endpoints) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"results": results})
+		return
 	}
+
+	testURL := s.delayTestURL()
+	ds := s.Settings()
+	running := s.sup.Status(ds.KotBinaryPath).State == StateRunning
+	providerAddr := s.sup.ActualProviderListen(kc.ClashProvider.Listen)
+
+	liveSet := make(map[string]bool)
+	if running {
+		if tel := s.sup.FetchTelemetry(providerAddr); tel != nil {
+			for _, est := range tel.Endpoints {
+				liveSet[est.Name] = true
+			}
+		} else {
+			activeEps, _ := selectRuntimeEndpoints(kc, ds)
+			for _, ep := range activeEps {
+				liveSet[ep.Name] = true
+			}
+		}
+	}
+
+	var liveIdxs []int
+	var offlineIdxs []int
+	var offlineEps []EndpointConfig
+	for i, ep := range kc.Endpoints {
+		if running && liveSet[ep.Name] {
+			liveIdxs = append(liveIdxs, i)
+		} else {
+			offlineIdxs = append(offlineIdxs, i)
+			offlineEps = append(offlineEps, ep)
+		}
+	}
+
+	var wg sync.WaitGroup
+	// Run live endpoints concurrently through running kot /delay API.
+	if len(liveIdxs) > 0 {
+		sem := make(chan struct{}, 6)
+		for _, idx := range liveIdxs {
+			wg.Add(1)
+			go func(i int, ep EndpointConfig) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				pctx, cancel := context.WithTimeout(r.Context(), probeTimeout+2*time.Second)
+				defer cancel()
+				if res, handled := probeViaRunningKotDelay(pctx, providerAddr, ep.Name, testURL, probeTimeout); handled {
+					s.setLatency(res)
+					results[i] = res
+					return
+				}
+				results[i] = s.pingEndpoint(r.Context(), ep, kc)
+			}(idx, kc.Endpoints[idx])
+		}
+	}
+
+	// Run all disabled/offline endpoints in a single parallel `kot probe` invocation.
+	if len(offlineEps) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			batch := s.probeViaKotCLI(r.Context(), offlineEps, kc, testURL, probeTimeout)
+			for _, idx := range offlineIdxs {
+				ep := kc.Endpoints[idx]
+				res := batch[ep.Name]
+				s.setLatency(res)
+				results[idx] = res
+			}
+		}()
+	}
+
 	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }
