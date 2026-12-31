@@ -615,6 +615,10 @@ func (s *Supervisor) terminatePID(pid int) {
 		if !strings.Contains(cmdline, "libkot.so") && !strings.Contains(cmdline, "/kot\x00") {
 			return
 		}
+	} else if runtime.GOOS == "windows" {
+		if !IsKotPID(pid) {
+			return
+		}
 	}
 	proc, err := os.FindProcess(pid)
 	if err != nil {
@@ -635,6 +639,9 @@ func (s *Supervisor) terminatePID(pid int) {
 			_ = proc.Kill()
 			time.Sleep(120 * time.Millisecond)
 		}
+	} else if runtime.GOOS == "windows" {
+		_ = proc.Kill()
+		time.Sleep(120 * time.Millisecond)
 	}
 	s.logs.Add("kotctl", fmt.Sprintf("cleaned up stale kot process (PID=%d)", pid))
 }

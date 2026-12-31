@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -96,6 +97,21 @@ func DetectEnv() EnvInfo {
 
 func SignalTerminate(_ *os.Process) bool { return false }
 func SignalReload(_ *os.Process) bool    { return false }
+
+// IsKotPID verifies that pid currently belongs to kot.exe before terminating a stale PID.
+func IsKotPID(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	cmd := exec.Command("tasklist", "/FI", "PID eq "+strconv.Itoa(pid), "/FO", "CSV", "/NH")
+	HideCmdWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	low := strings.ToLower(string(out))
+	return strings.Contains(low, `"kot.exe"`) || strings.Contains(low, `"kcp-over-tcp.exe"`)
+}
 
 // CleanupFirewallRules removes both kot* and legacy kcp-over-tcp* firewall rules on hard stop.
 func CleanupFirewallRules() {

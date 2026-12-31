@@ -413,6 +413,10 @@ func (s *ControlServer) handleStart(w http.ResponseWriter, r *http.Request) {
 	if s.tunBridge != nil {
 		s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))
 	}
+	if ds.UserStoppedCore {
+		ds.UserStoppedCore = false
+		_ = s.SaveSettingsDirect(ds)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -425,6 +429,11 @@ func (s *ControlServer) handleStop(w http.ResponseWriter, r *http.Request) {
 		s.tunBridge.Detach()
 	}
 	_ = s.sup.Stop()
+	ds := s.Settings()
+	if !ds.UserStoppedCore {
+		ds.UserStoppedCore = true
+		_ = s.SaveSettingsDirect(ds)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -550,6 +559,11 @@ func (s *ControlServer) handleSettings(w http.ResponseWriter, r *http.Request) {
 			ds.RawPrivChecked = prev.RawPrivChecked
 			ds.RawPrivAvailable = prev.RawPrivAvailable
 			ds.RawPrivReason = prev.RawPrivReason
+		}
+		if ds.AutoStartCore && !prev.AutoStartCore {
+			ds.UserStoppedCore = false
+		} else {
+			ds.UserStoppedCore = prev.UserStoppedCore
 		}
 		ds.Normalize(s.dataDir)
 		setAndroidDNSServers(ds.AndroidDNS)

@@ -515,6 +515,7 @@ type AppSettings struct {
 	KotBinaryPath       string             `json:"kot_binary_path"`
 	KotConfigPath       string             `json:"kot_config_path"`
 	AutoStartCore       bool               `json:"auto_start_core"`
+	UserStoppedCore     bool               `json:"user_stopped_core,omitempty"`
 	AllowLAN            bool               `json:"allow_lan"`
 	DelayTestURL        string             `json:"delay_test_url"`
 	NodeGroups          map[string]string  `json:"node_groups,omitempty"`
@@ -576,7 +577,7 @@ func DefaultAppSettings(dataDir string) AppSettings {
 	singleDef := runtime.GOOS == "android" || runtime.GOOS == "ios"
 	return AppSettings{
 		KotConfigPath:     filepath.Join(dataDir, "client.yaml"),
-		AutoStartCore:     true,
+		AutoStartCore:     false,
 		DelayTestURL:      "http://cp.cloudflare.com/generate_204",
 		NodeGroups:        map[string]string{},
 		DisabledNodes:     map[string]bool{},

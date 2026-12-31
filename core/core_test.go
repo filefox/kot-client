@@ -573,3 +573,51 @@ func TestWaitReadyFailsWhenCoreStopped(t *testing.T) {
 		t.Fatalf("expected ok=false when core stopped, got %s", rec.Body.String())
 	}
 }
+
+func TestStopPersistsStoppedStateAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	def := DefaultAppSettings(dir)
+	if def.AutoStartCore {
+		t.Fatalf("DefaultAppSettings().AutoStartCore should default to false")
+	}
+	if shouldAutoStartCore(false, def, true, 2) {
+		t.Fatalf("default settings must not auto-start core")
+	}
+
+	// Simulate an existing user with auto_start_core=true who explicitly clicks Stop,
+	// exits the client, and reopens it.
+	logs := NewLogBuffer(100)
+	sup := NewSupervisor(dir, logs)
+	srv, err := NewControlServer(dir, "127.0.0.1:0", "", "kotctl test", logs, sup, nil)
+	if err != nil {
+		t.Fatalf("NewControlServer: %v", err)
+	}
+	ds := srv.Settings()
+	ds.AutoStartCore = true
+	if err := srv.SaveSettingsDirect(ds); err != nil {
+		t.Fatalf("SaveSettingsDirect: %v", err)
+	}
+	if !shouldAutoStartCore(false, srv.Settings(), true, 2) {
+		t.Fatalf("expected auto-start when auto_start_core=true and not manually stopped")
+	}
+
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/control/stop", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("stop failed: %d %s", rec.Code, rec.Body.String())
+	}
+	reloaded, err := LoadAppSettings(dir)
+	if err != nil {
+		t.Fatalf("LoadAppSettings: %v", err)
+	}
+	if !reloaded.UserStoppedCore {
+		t.Fatalf("expected UserStoppedCore=true persisted after /api/control/stop")
+	}
+	if shouldAutoStartCore(false, reloaded, true, 2) {
+		t.Fatalf("must not auto-start after user manually stopped core before exiting")
+	}
+	// Explicit CLI -auto-start (e.g. Android VpnService) still overrides.
+	if !shouldAutoStartCore(true, reloaded, true, 2) {
+		t.Fatalf("explicit CLI -auto-start should still start core")
+	}
+}

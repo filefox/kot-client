@@ -124,7 +124,10 @@ func main() {
 		}
 	}
 
-	if (*autoStart || ds.AutoStartCore) && exists && len(kc.Endpoints) > 0 {
+	// Clean up any orphaned kot core left behind by a previous hard-exit on desktop/mobile.
+	sup.cleanupStaleProcess()
+
+	if shouldAutoStartCore(*autoStart, ds, exists, len(kc.Endpoints)) {
 		if err := sup.Start(ds); err != nil {
 			logs.Add("kotctl", "WARNING: auto-start kot core failed: "+err.Error())
 		} else if tunBridge != nil {
@@ -138,4 +141,14 @@ func main() {
 	}
 	_ = sup.Stop()
 	_ = srv.Close()
+}
+
+func shouldAutoStartCore(cliAutoStart bool, ds AppSettings, cfgExists bool, endpointCount int) bool {
+	if !cfgExists || endpointCount <= 0 {
+		return false
+	}
+	if cliAutoStart {
+		return true
+	}
+	return ds.AutoStartCore && !ds.UserStoppedCore
 }

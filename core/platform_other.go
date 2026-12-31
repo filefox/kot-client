@@ -87,4 +87,6 @@ func SignalReload(p *os.Process) bool {
 	return p.Signal(syscall.SIGHUP) == nil
 }
 
+func IsKotPID(_ int) bool { return true }
+
 func CleanupFirewallRules() {}
