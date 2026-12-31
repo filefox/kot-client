@@ -322,3 +322,88 @@ func TestUpdateScriptsAndZipExtract(t *testing.T) {
 		t.Fatalf("expected kot-client.exe in stage dir")
 	}
 }
+
+func TestUpdaterRateLimitFallbackToWebAndETag(t *testing.T) {
+	var apiHits, webAtomHits, webExpHits int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/", func(w http.ResponseWriter, r *http.Request) {
+		apiHits++
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded for 175.0.194.52."}`))
+	})
+	mux.HandleFunc("/filefox/kot-client/releases.atom", func(w http.ResponseWriter, _ *http.Request) {
+		webAtomHits++
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.5.0-demo</id>
+    <updated>2026-12-31T06:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/filefox/kot-client/releases/tag/v0.5.0-demo"/>
+    <title>kot-client v0.5.0-demo</title>
+    <content type="html">&lt;p&gt;Web fallback release notes&lt;/p&gt;</content>
+  </entry>
+</feed>`))
+	})
+	mux.HandleFunc("/filefox/kot-client/releases/expanded_assets/v0.5.0-demo", func(w http.ResponseWriter, _ *http.Request) {
+		webExpHits++
+		_, _ = w.Write([]byte(`<ul>
+<li><a href="/filefox/kot-client/releases/download/v0.5.0-demo/kot-client-v0.5.0-demo-windows-amd64.zip">win</a></li>
+<li><a href="/filefox/kot-client/releases/download/v0.5.0-demo/SHA256SUMS.txt">sums</a></li>
+</ul>`))
+	})
+	mux.HandleFunc("/filefox/kot/releases.atom", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/2/v3.1.0-demo</id>
+    <updated>2026-12-31T06:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/filefox/kot/releases/tag/v3.1.0-demo"/>
+    <title>kot v3.1.0-demo</title>
+    <content type="html">&lt;p&gt;Core fallback notes&lt;/p&gt;</content>
+  </entry>
+</feed>`))
+	})
+	mux.HandleFunc("/filefox/kot/releases/expanded_assets/v3.1.0-demo", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	mux.HandleFunc("/filefox/kot/releases/download/v3.1.0-demo/SHA256SUMS.txt", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "1111111111111111111111111111111111111111111111111111111111111111  kot-windows-amd64.zip")
+	})
+
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	dir := t.TempDir()
+	upd := NewUpdater(UpdaterOptions{
+		DataDir:       dir,
+		ClientVersion: "v0.4.0",
+		APIBase:       ts.URL,
+		WebBase:       ts.URL,
+		Platform:      "windows",
+		Arch:          "amd64",
+	}, NewLogBuffer(50), nil, func() AppSettings { return DefaultAppSettings(dir) }, func() string { return "" }, nil)
+
+	snap, err := upd.Check(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("expected 403 rate limit to fall back to web endpoints cleanly, got: %v", err)
+	}
+	if snap.Client == nil || snap.Client.LatestVersion != "v0.5.0-demo" || !snap.Client.UpdateAvailable || snap.Client.AssetName != "kot-client-v0.5.0-demo-windows-amd64.zip" {
+		t.Fatalf("unexpected client fallback result: %+v", snap.Client)
+	}
+	if snap.Core == nil || snap.Core.LatestVersion != "v3.1.0-demo" || snap.Core.AssetName != "kot-windows-amd64.zip" {
+		t.Fatalf("unexpected core SHA256SUMS fallback result: %+v", snap.Core)
+	}
+	if webAtomHits == 0 || webExpHits == 0 {
+		t.Fatalf("expected web fallback hits, got atom=%d exp=%d", webAtomHits, webExpHits)
+	}
+
+	// Second check during rate-limit cooldown should skip api.github.com completely.
+	prevAPIHits := apiHits
+	if _, err := upd.Check(t.Context(), nil); err != nil {
+		t.Fatalf("second check during backoff failed: %v", err)
+	}
+	if apiHits != prevAPIHits {
+		t.Fatalf("expected api.github.com to be bypassed during rate-limit backoff (hits %d -> %d)", prevAPIHits, apiHits)
+	}
+}

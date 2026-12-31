@@ -9,14 +9,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -28,6 +31,7 @@ const (
 	defaultClientUpdateRepo = "filefox/kot-client"
 	defaultCoreUpdateRepo   = "filefox/kot"
 	defaultGitHubAPIBase    = "https://api.github.com"
+	defaultGitHubWebBase    = "https://github.com"
 	maxUpdaterAssetBytes    = 256 << 20 // 256 MiB safety cap
 	updateCheckInterval     = 6 * time.Hour
 )
@@ -222,8 +226,14 @@ type UpdaterOptions struct {
 	ClientRepo    string
 	CoreRepo      string
 	APIBase       string
+	WebBase       string // optional override for GitHub web fallback (https://github.com)
 	Platform      string // optional override for testing
 	Arch          string // optional override for testing
+}
+
+type cachedReleaseList struct {
+	etag     string
+	releases []ghRelease
 }
 
 type Updater struct {
@@ -235,6 +245,7 @@ type Updater struct {
 	clientRepo    string
 	coreRepo      string
 	apiBase       string
+	webBase       string
 	platform      string
 	arch          string
 
@@ -244,9 +255,11 @@ type Updater struct {
 	getMixedAddr  func() string
 	saveSettings  func(AppSettings) error
 
-	mu            sync.RWMutex
-	opMu          sync.Mutex
-	snap          UpdateStatusSnapshot
+	mu                  sync.RWMutex
+	opMu                sync.Mutex
+	snap                UpdateStatusSnapshot
+	apiCache            map[string]cachedReleaseList
+	apiRateLimitedUntil time.Time
 }
 
 func NewUpdater(opts UpdaterOptions, logs *LogBuffer, sup *Supervisor, getSettings func() AppSettings, getMixedAddr func() string, saveSettings func(AppSettings) error) *Updater {
@@ -273,6 +286,10 @@ func NewUpdater(opts UpdaterOptions, logs *LogBuffer, sup *Supervisor, getSettin
 	if apiBase == "" {
 		apiBase = defaultGitHubAPIBase
 	}
+	webBase := strings.TrimRight(strings.TrimSpace(opts.WebBase), "/")
+	if webBase == "" && apiBase == defaultGitHubAPIBase {
+		webBase = defaultGitHubWebBase
+	}
 	cVer := strings.TrimSpace(opts.ClientVersion)
 	if cVer == "" {
 		cVer = version
@@ -290,6 +307,7 @@ func NewUpdater(opts UpdaterOptions, logs *LogBuffer, sup *Supervisor, getSettin
 		clientRepo:    cRepo,
 		coreRepo:      kRepo,
 		apiBase:       apiBase,
+		webBase:       webBase,
 		platform:      plat,
 		arch:          arch,
 		logs:          logs,
@@ -297,6 +315,7 @@ func NewUpdater(opts UpdaterOptions, logs *LogBuffer, sup *Supervisor, getSettin
 		getSettings:   getSettings,
 		getMixedAddr:  getMixedAddr,
 		saveSettings:  saveSettings,
+		apiCache:      make(map[string]cachedReleaseList),
 	}
 	u.snap = UpdateStatusSnapshot{
 		State:               "idle",
@@ -378,9 +397,320 @@ func (u *Updater) doWithFallback(ctx context.Context, timeout time.Duration, fn 
 	return lastErr
 }
 
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	ID      string     `xml:"id"`
+	Title   string     `xml:"title"`
+	Updated string     `xml:"updated"`
+	Links   []atomLink `xml:"link"`
+	Content string     `xml:"content"`
+}
+
+type atomLink struct {
+	Rel  string `xml:"rel,attr"`
+	Href string `xml:"href,attr"`
+}
+
+var (
+	htmlTagRe       = regexp.MustCompile(`<[^>]+>`)
+	multiBlankRe    = regexp.MustCompile(`\n{3,}`)
+	githubTokenEnvs = []string{"GITHUB_TOKEN", "GH_TOKEN"}
+)
+
+func githubAuthToken() string {
+	for _, k := range githubTokenEnvs {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func stripHTMLToText(raw string) string {
+	s := strings.ReplaceAll(raw, "<br>", "\n")
+	s = strings.ReplaceAll(s, "<br/>", "\n")
+	s = strings.ReplaceAll(s, "<br />", "\n")
+	s = strings.ReplaceAll(s, "</p>", "\n")
+	s = strings.ReplaceAll(s, "</li>", "\n")
+	s = strings.ReplaceAll(s, "</h2>", "\n")
+	s = strings.ReplaceAll(s, "</h3>", "\n")
+	s = htmlTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		out = append(out, strings.TrimSpace(ln))
+	}
+	cleaned := strings.TrimSpace(multiBlankRe.ReplaceAllString(strings.Join(out, "\n"), "\n\n"))
+	if len(cleaned) > 4096 {
+		cleaned = cleaned[:4096]
+	}
+	return cleaned
+}
+
+func extractTagFromAtomEntry(e atomEntry) string {
+	for _, l := range e.Links {
+		if idx := strings.Index(l.Href, "/releases/tag/"); idx >= 0 {
+			tag := l.Href[idx+len("/releases/tag/"):]
+			if q := strings.IndexAny(tag, "?#"); q >= 0 {
+				tag = tag[:q]
+			}
+			if decoded, err := url.PathUnescape(tag); err == nil && strings.TrimSpace(decoded) != "" {
+				return strings.TrimSpace(decoded)
+			}
+			if strings.TrimSpace(tag) != "" {
+				return strings.TrimSpace(tag)
+			}
+		}
+	}
+	if idx := strings.LastIndex(e.ID, "/"); idx >= 0 && idx+1 < len(e.ID) {
+		return strings.TrimSpace(e.ID[idx+1:])
+	}
+	return ""
+}
+
+func isLikelyPrereleaseTag(tag, title string) bool {
+	if p := parseSemverTag(tag); p.valid && len(p.pre) > 0 {
+		return true
+	}
+	lowTitle := strings.ToLower(title)
+	return strings.Contains(lowTitle, "pre-release") || strings.Contains(lowTitle, "prerelease")
+}
+
+func parseExpandedAssetsHTML(body, webBase, repo, tag string) []ghReleaseAsset {
+	escRepo := regexp.QuoteMeta(repo)
+	escTag := regexp.QuoteMeta(url.PathEscape(tag))
+	// Match both raw and path-escaped tag forms in href attributes.
+	re := regexp.MustCompile(`(?i)href="(/[^"]*` + escRepo + `/releases/download/(?:` + escTag + `|` + regexp.QuoteMeta(tag) + `)/([^"?#]+))"`)
+	matches := re.FindAllStringSubmatch(body, -1)
+	seen := make(map[string]struct{}, len(matches))
+	assets := make([]ghReleaseAsset, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		name, err := url.PathUnescape(m[2])
+		if err != nil || strings.TrimSpace(name) == "" {
+			name = m[2]
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		dlURL := fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, url.PathEscape(tag), url.PathEscape(name))
+		assets = append(assets, ghReleaseAsset{
+			Name:               name,
+			BrowserDownloadURL: dlURL,
+		})
+	}
+	return assets
+}
+
+func parseAssetsFromSHA256Sums(content, webBase, repo, tag string) []ghReleaseAsset {
+	seen := make(map[string]struct{})
+	var assets []ghReleaseAsset
+	for _, raw := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || len(fields[0]) != 64 {
+			continue
+		}
+		name := filepath.Base(strings.TrimPrefix(fields[1], "*"))
+		if name == "" || name == "." || name == "/" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		assets = append(assets, ghReleaseAsset{
+			Name:               name,
+			BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/%s", webBase, repo, url.PathEscape(tag), url.PathEscape(name)),
+		})
+	}
+	if len(assets) > 0 {
+		if _, ok := seen["SHA256SUMS.txt"]; !ok {
+			assets = append(assets, ghReleaseAsset{
+				Name:               "SHA256SUMS.txt",
+				BrowserDownloadURL: fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", webBase, repo, url.PathEscape(tag)),
+			})
+		}
+	}
+	return assets
+}
+
+func (u *Updater) fetchWebURL(ctx context.Context, rawURL, accept string) (body []byte, finalURL string, err error) {
+	ds := AppSettings{}
+	if u.getSettings != nil {
+		ds = u.getSettings()
+	}
+	urls := []string{rawURL}
+	if m := strings.TrimSpace(ds.UpdateMirrorURL); m != "" {
+		urls = append(urls, applyMirror(rawURL, m))
+	}
+	var lastErr error
+	for _, target := range urls {
+		err := u.doWithFallback(ctx, 18*time.Second, func(cli *http.Client) error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+			if err != nil {
+				return err
+			}
+			if accept != "" {
+				req.Header.Set("Accept", accept)
+			}
+			req.Header.Set("User-Agent", "kot-client/"+u.clientVersion)
+			resp, err := cli.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+				return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+			}
+			data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			if err != nil {
+				return err
+			}
+			body = data
+			if resp.Request != nil && resp.Request.URL != nil {
+				finalURL = resp.Request.URL.String()
+			}
+			return nil
+		})
+		if err == nil {
+			return body, finalURL, nil
+		}
+		lastErr = err
+	}
+	return nil, "", lastErr
+}
+
+// fetchLatestReleaseViaWeb queries github.com web endpoints (releases/latest,
+// releases.atom, releases/expanded_assets, SHA256SUMS.txt), which are NOT
+// subject to api.github.com's 60 req/hr unauthenticated IP rate limit.
+func (u *Updater) fetchLatestReleaseViaWeb(ctx context.Context, repo string, includePrerelease bool) (*ghRelease, error) {
+	if u.webBase == "" {
+		return nil, errors.New("GitHub web fallback disabled")
+	}
+
+	// 1. Fetch releases.atom to get recent releases, timestamps, and notes.
+	var entries []atomEntry
+	atomURL := fmt.Sprintf("%s/%s/releases.atom", u.webBase, repo)
+	if atomBytes, _, err := u.fetchWebURL(ctx, atomURL, "application/atom+xml, application/xml, text/xml"); err == nil {
+		var feed atomFeed
+		if xml.Unmarshal(atomBytes, &feed) == nil {
+			entries = feed.Entries
+		}
+	}
+
+	var chosen *ghRelease
+	if !includePrerelease {
+		// Authoritative latest non-prerelease tag via github.com/<repo>/releases/latest
+		latestURL := fmt.Sprintf("%s/%s/releases/latest", u.webBase, repo)
+		if body, finalURL, err := u.fetchWebURL(ctx, latestURL, "application/json"); err == nil {
+			var latestMeta struct {
+				TagName string `json:"tag_name"`
+			}
+			tag := ""
+			if json.Unmarshal(body, &latestMeta) == nil && strings.TrimSpace(latestMeta.TagName) != "" {
+				tag = strings.TrimSpace(latestMeta.TagName)
+			} else if idx := strings.Index(finalURL, "/releases/tag/"); idx >= 0 {
+				t := finalURL[idx+len("/releases/tag/"):]
+				if q := strings.IndexAny(t, "?#"); q >= 0 {
+					t = t[:q]
+				}
+				if dec, err := url.PathUnescape(t); err == nil {
+					tag = strings.TrimSpace(dec)
+				} else {
+					tag = strings.TrimSpace(t)
+				}
+			}
+			if tag != "" {
+				chosen = &ghRelease{
+					TagName:    tag,
+					Name:       tag,
+					Prerelease: false,
+					HTMLURL:    fmt.Sprintf("%s/%s/releases/tag/%s", u.webBase, repo, url.PathEscape(tag)),
+				}
+				for _, e := range entries {
+					if strings.EqualFold(extractTagFromAtomEntry(e), tag) {
+						chosen.PublishedAt = strings.TrimSpace(e.Updated)
+						chosen.Body = stripHTMLToText(e.Content)
+						if strings.TrimSpace(e.Title) != "" {
+							chosen.Name = strings.TrimSpace(e.Title)
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if chosen == nil {
+		for _, e := range entries {
+			tag := extractTagFromAtomEntry(e)
+			if tag == "" {
+				continue
+			}
+			isPre := isLikelyPrereleaseTag(tag, e.Title)
+			if isPre && !includePrerelease {
+				continue
+			}
+			cand := &ghRelease{
+				TagName:     tag,
+				Name:        strings.TrimSpace(e.Title),
+				Body:        stripHTMLToText(e.Content),
+				Prerelease:  isPre,
+				HTMLURL:     fmt.Sprintf("%s/%s/releases/tag/%s", u.webBase, repo, url.PathEscape(tag)),
+				PublishedAt: strings.TrimSpace(e.Updated),
+			}
+			if chosen == nil || compareSemver(cand.TagName, chosen.TagName) > 0 {
+				chosen = cand
+			}
+		}
+	}
+	if chosen == nil {
+		return nil, fmt.Errorf("未在 %s 找到匹配版本 (prerelease=%v)", repo, includePrerelease)
+	}
+
+	// 2. Discover release assets via expanded_assets (fallback: SHA256SUMS.txt).
+	expURL := fmt.Sprintf("%s/%s/releases/expanded_assets/%s", u.webBase, repo, url.PathEscape(chosen.TagName))
+	if expBytes, _, err := u.fetchWebURL(ctx, expURL, "text/html"); err == nil {
+		chosen.Assets = parseExpandedAssetsHTML(string(expBytes), u.webBase, repo, chosen.TagName)
+	}
+	if len(chosen.Assets) == 0 {
+		sumsURL := fmt.Sprintf("%s/%s/releases/download/%s/SHA256SUMS.txt", u.webBase, repo, url.PathEscape(chosen.TagName))
+		if sumsBytes, _, err := u.fetchWebURL(ctx, sumsURL, "text/plain"); err == nil {
+			chosen.Assets = parseAssetsFromSHA256Sums(string(sumsBytes), u.webBase, repo, chosen.TagName)
+		}
+	}
+	return chosen, nil
+}
+
 func (u *Updater) fetchLatestRelease(ctx context.Context, repo string, includePrerelease bool) (*ghRelease, error) {
+	// Skip api.github.com while rate-limited and use zero-quota web endpoints directly.
+	u.mu.RLock()
+	rateLimited := u.webBase != "" && time.Now().Before(u.apiRateLimitedUntil)
+	cached, hasCached := u.apiCache[repo]
+	u.mu.RUnlock()
+
+	if rateLimited {
+		if rel, err := u.fetchLatestReleaseViaWeb(ctx, repo, includePrerelease); err == nil {
+			return rel, nil
+		}
+	}
+
 	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=15", u.apiBase, repo)
 	var releases []ghRelease
+	var hitRateLimit bool
+	var rateResetUntil time.Time
 	err := u.doWithFallback(ctx, 18*time.Second, func(cli *http.Client) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
@@ -388,18 +718,71 @@ func (u *Updater) fetchLatestRelease(ctx context.Context, repo string, includePr
 		}
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("User-Agent", "kot-client/"+u.clientVersion)
+		if tok := githubAuthToken(); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if hasCached && cached.etag != "" {
+			req.Header.Set("If-None-Match", cached.etag)
+		}
 		resp, err := cli.Do(req)
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotModified && hasCached {
+			releases = cached.releases
+			return nil
+		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return fmt.Errorf("GitHub API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			bodyStr := strings.TrimSpace(string(body))
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+				if resp.Header.Get("X-RateLimit-Remaining") == "0" || strings.Contains(strings.ToLower(bodyStr), "rate limit") {
+					hitRateLimit = true
+					resetAt := time.Now().Add(15 * time.Minute)
+					if rawReset := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); rawReset != "" {
+						if unixSec, perr := strconv.ParseInt(rawReset, 10, 64); perr == nil {
+							cand := time.Unix(unixSec, 0)
+							if d := time.Until(cand); d >= time.Minute && d <= time.Hour {
+								resetAt = cand
+							}
+						}
+					}
+					rateResetUntil = resetAt
+				}
+			}
+			return fmt.Errorf("GitHub API HTTP %d: %s", resp.StatusCode, bodyStr)
 		}
-		return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&releases)
+		var decoded []ghRelease
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
+			return err
+		}
+		releases = decoded
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			u.mu.Lock()
+			if u.apiCache == nil {
+				u.apiCache = make(map[string]cachedReleaseList)
+			}
+			u.apiCache[repo] = cachedReleaseList{etag: etag, releases: decoded}
+			u.mu.Unlock()
+		}
+		return nil
 	})
 	if err != nil {
+		if hitRateLimit && !rateResetUntil.IsZero() {
+			u.mu.Lock()
+			u.apiRateLimitedUntil = rateResetUntil
+			u.mu.Unlock()
+			u.logf("GitHub API 触发限流，已自动切换至免限流 Releases 通道 (%s)", repo)
+		}
+		if u.webBase != "" {
+			if rel, webErr := u.fetchLatestReleaseViaWeb(ctx, repo, includePrerelease); webErr == nil {
+				return rel, nil
+			}
+		}
+		if hitRateLimit {
+			return nil, errors.New("GitHub API 触发限流且备用通道不可达，请稍后重试或配置更新镜像")
+		}
 		return nil, err
 	}
 	var best *ghRelease
