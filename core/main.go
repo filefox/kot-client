@@ -31,7 +31,19 @@ func main() {
 	tunSock := flag.String("tun-sock", "", "optional Unix socket path for Android VpnService TUN fd bridge")
 	tunMTU := flag.Int("tun-mtu", 1500, "MTU for Android gVisor TUN bridge")
 	autoStart := flag.Bool("auto-start", false, "auto-start kot core when client.yaml has endpoints")
+	noElevate := flag.Bool("no-elevate", false, "skip Windows UAC startup elevation prompt")
 	flag.Parse()
+
+	var uacDeclined bool
+	var uacErr error
+	if shouldAttemptWindowsElevation(runtime.GOOS, IsPrivileged(), *noElevate, *appPID) {
+		launched, declined, err := RequestWindowsElevation(os.Args[1:])
+		if launched {
+			os.Exit(0)
+		}
+		uacDeclined = declined
+		uacErr = err
+	}
 
 	if *token == "" {
 		*token = os.Getenv("KOT_CTL_TOKEN")
@@ -50,6 +62,11 @@ func main() {
 	_ = os.MkdirAll(*dataDir, 0o755)
 
 	logs := NewLogBuffer(1500)
+	if uacDeclined {
+		logs.Add("kotctl", "Windows UAC 权限申请被用户拒绝，已降级为非特权模式（Tier-2 UDP / Tier-3 XHTTP）")
+	} else if uacErr != nil {
+		logs.Add("kotctl", "Windows UAC 提权失败，已降级为非特权模式（Tier-2 UDP / Tier-3 XHTTP）: "+uacErr.Error())
+	}
 	sup := NewSupervisor(*dataDir, logs)
 	if strings.TrimSpace(*kotBin) != "" {
 		sup.SetBundledBinary(*kotBin)
@@ -57,6 +74,14 @@ func main() {
 
 	ds, _ := LoadAppSettings(*dataDir)
 	setAndroidDNSServers(ds.AndroidDNS)
+	// On Windows, UAC privilege is decided per launch; never let an old unprivileged
+	// raw-probe cache block a newly elevated session.
+	if runtime.GOOS == "windows" && IsPrivileged() && ds.RawPrivChecked && !ds.RawPrivAvailable {
+		ds.RawPrivChecked = false
+		ds.RawPrivAvailable = false
+		ds.RawPrivReason = ""
+		_ = SaveAppSettings(*dataDir, ds)
+	}
 	// Migrate legacy KotBinaryPath that was previously auto-populated from -kot-bin:
 	// if it matches the bundled path or no longer exists on disk, clear it so managed
 	// core updates in <dataDir>/bin/ take precedence automatically.
@@ -110,6 +135,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	WatchParentProcessExit(ctx, *appPID, stop)
 
 	if err := srv.Start(ctx); err != nil {
 		log.Fatalf("start control API on %s failed: %v", *listen, err)
@@ -151,4 +177,8 @@ func shouldAutoStartCore(cliAutoStart bool, ds AppSettings, cfgExists bool, endp
 		return true
 	}
 	return ds.AutoStartCore && !ds.UserStoppedCore
+}
+
+func shouldAttemptWindowsElevation(goos string, isPriv, noElevate bool, appPID int) bool {
+	return goos == "windows" && !isPriv && !noElevate && appPID > 0
 }

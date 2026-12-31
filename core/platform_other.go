@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,3 +91,9 @@ func SignalReload(p *os.Process) bool {
 func IsKotPID(_ int) bool { return true }
 
 func CleanupFirewallRules() {}
+
+func RequestWindowsElevation(_ []string) (bool, bool, error) {
+	return false, false, nil
+}
+
+func WatchParentProcessExit(_ context.Context, _ int, _ func()) {}

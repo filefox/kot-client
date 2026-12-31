@@ -128,7 +128,27 @@ func (s *ControlServer) KotConfig() (KotConfig, bool) {
 }
 
 func (s *ControlServer) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.listen)
+	var (
+		ln  net.Listener
+		err error
+	)
+	attempts := 1
+	if !strings.HasSuffix(s.listen, ":0") {
+		attempts = 30
+	}
+	for i := 0; i < attempts; i++ {
+		ln, err = net.Listen("tcp", s.listen)
+		if err == nil {
+			break
+		}
+		if i+1 < attempts {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
 	if err != nil {
 		return err
 	}

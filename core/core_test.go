@@ -651,3 +651,43 @@ func TestProbeViaRunningKotDelay(t *testing.T) {
 		t.Fatalf("unexpected probe result: %+v", res)
 	}
 }
+
+func TestShouldAttemptWindowsElevation(t *testing.T) {
+	if !shouldAttemptWindowsElevation("windows", false, false, 1234) {
+		t.Fatalf("expected unprivileged Windows GUI launch with appPID to prompt UAC")
+	}
+	if shouldAttemptWindowsElevation("windows", true, false, 1234) {
+		t.Fatalf("already-privileged Windows launch must not prompt UAC")
+	}
+	if shouldAttemptWindowsElevation("windows", false, true, 1234) {
+		t.Fatalf("-no-elevate launch must not prompt UAC again")
+	}
+	if shouldAttemptWindowsElevation("windows", false, false, 0) {
+		t.Fatalf("CLI/test launch without -app-pid must not prompt UAC")
+	}
+	if shouldAttemptWindowsElevation("linux", false, false, 1234) {
+		t.Fatalf("non-Windows launch must not prompt Windows UAC")
+	}
+}
+
+func TestDowngradeUnprivilegedWindowsTransport(t *testing.T) {
+	cfg := DefaultKotConfig()
+	cfg.Transport = "faketcp"
+	cfg.Endpoints = []EndpointConfig{
+		{Name: "a", Transport: "faketcp"},
+		{Name: "b", Transport: "auto"},
+		{Name: "c", Transport: "xhttp"},
+	}
+	if !downgradeUnprivilegedWindowsTransport(&cfg) {
+		t.Fatalf("expected faketcp config to downgrade")
+	}
+	if cfg.Transport != "auto" || cfg.Endpoints[0].Transport != "auto" {
+		t.Fatalf("expected faketcp downgraded to auto, got global=%q ep0=%q", cfg.Transport, cfg.Endpoints[0].Transport)
+	}
+	if cfg.Endpoints[1].Transport != "auto" || cfg.Endpoints[2].Transport != "xhttp" {
+		t.Fatalf("unexpected mutation of non-faketcp endpoints: %+v", cfg.Endpoints)
+	}
+	if downgradeUnprivilegedWindowsTransport(&cfg) {
+		t.Fatalf("second downgrade call should report unchanged")
+	}
+}

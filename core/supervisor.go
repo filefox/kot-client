@@ -544,6 +544,24 @@ func pickFreePortIfBusy(listen string, isUDP bool) (string, bool) {
 	return free, true
 }
 
+func downgradeUnprivilegedWindowsTransport(rt *KotConfig) bool {
+	if rt == nil {
+		return false
+	}
+	changed := false
+	if strings.EqualFold(strings.TrimSpace(rt.Transport), "faketcp") {
+		rt.Transport = "auto"
+		changed = true
+	}
+	for i := range rt.Endpoints {
+		if strings.EqualFold(strings.TrimSpace(rt.Endpoints[i].Transport), "faketcp") {
+			rt.Endpoints[i].Transport = "auto"
+			changed = true
+		}
+	}
+	return changed
+}
+
 // prepareRuntimeConfig writes client.runtime.yaml containing only the enabled
 // (or single active on mobile) endpoints while leaving client.yaml intact.
 // It also auto-shifts local listener ports if another app holds e.g. :7890.
@@ -556,6 +574,11 @@ func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings, r
 	rt.Endpoints = selected
 	if single {
 		rt.Routing.Balancer = "fallback"
+	}
+	if runtime.GOOS == "windows" && !IsPrivileged() {
+		if downgradeUnprivilegedWindowsTransport(&rt) {
+			s.logs.Add("kotctl", "未获取 Windows 管理员权限，运行时已将 Fake-TCP 降级为自动模式（Tier-2 UDP -> Tier-3 XHTTP）")
+		}
 	}
 	if resolvePorts {
 		if rt.Mixed.Listen != "" {
@@ -731,7 +754,12 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	useRoot := runtime.GOOS == "android" && settings.AndroidUseRoot && !IsPrivileged() && !skipRootRetry &&
 		(cfg.Transport == "" || cfg.Transport == "auto" || cfg.Transport == "faketcp")
 	effectivePriv := IsPrivileged() || useRoot
-	skipRawProbe := !effectivePriv && settings.RawPrivChecked && !settings.RawPrivAvailable
+	winUnprivDowngrade := runtime.GOOS == "windows" && !effectivePriv
+	skipRawProbe := winUnprivDowngrade || (!effectivePriv && settings.RawPrivChecked && !settings.RawPrivAvailable)
+	skipRawReason := settings.RawPrivReason
+	if winUnprivDowngrade {
+		skipRawReason = "Windows 未授予管理员权限，自动降级至 Tier-2 UDP / Tier-3 XHTTP"
+	}
 
 	autoFW := effectivePriv && cfg.Transport != "udp" && cfg.Transport != "xhttp"
 	fwBack := "auto"
@@ -759,7 +787,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 		if skipRawProbe {
 			extraEnv = append(extraEnv,
 				"KOT_SKIP_RAW_PROBE=1",
-				"KOT_SKIP_RAW_PROBE_REASON="+settings.RawPrivReason,
+				"KOT_SKIP_RAW_PROBE_REASON="+skipRawReason,
 			)
 		}
 		if runtime.GOOS == "android" && strings.TrimSpace(settings.AndroidDNS) != "" {
@@ -772,7 +800,7 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	HideCmdWindow(cmd)
 	attachParentDeathSignal(cmd)
 	var w io.Writer = s.logs.Writer("kot")
-	if !effectivePriv && !skipRawProbe {
+	if !effectivePriv && !skipRawProbe && runtime.GOOS != "windows" {
 		w = &privDetectWriter{dst: w, onDeny: s.recordRawPrivDenied}
 	}
 	cmd.Stdout = w
