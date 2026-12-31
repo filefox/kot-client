@@ -1527,10 +1527,19 @@
       mixed: Object.assign({}, kotCfg.mixed || {}, { listen: `${host}:${port}` }),
       tun: Object.assign({}, kotCfg.tun || {}, { enabled: $("set-tun-enabled").checked }),
     });
+    const needRestart = state?.core?.state === "running" && (
+      !!kotCfg.tun?.enabled !== !!nextCfg.tun?.enabled ||
+      (kotCfg.mixed?.listen || "") !== (nextCfg.mixed?.listen || "")
+    );
     try {
       await api("/api/settings", { method: "PUT", body: ds });
-      await api("/api/config", { method: "PUT", body: { config: nextCfg, restart: false } });
-      toast("常规设置已保存"); loadConfig(); refreshStatus();
+      const res = await api("/api/config", { method: "PUT", body: { config: nextCfg, restart: needRestart } });
+      if (res?.restart_error) {
+        toast(`设置已保存，但重启内核失败：${res.restart_error}`, "err");
+      } else {
+        toast(needRestart ? "常规设置已保存并重启生效" : "常规设置已保存");
+      }
+      loadConfig(); refreshStatus();
     } catch (e) { toast(e.message, "err"); }
   };
   $("btn-gen-psk").onclick = async () => {

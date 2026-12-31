@@ -804,3 +804,25 @@ func TestDowngradeUnprivilegedWindowsTransport(t *testing.T) {
 		t.Fatalf("second downgrade call should report unchanged")
 	}
 }
+
+func TestNeedsCoreFullRestartAndWintunLookup(t *testing.T) {
+	base := DefaultKotConfig()
+	same := base
+	same.Routing.Mode = "global"
+	if needsCoreFullRestart(base, same) {
+		t.Fatalf("routing mode change should hot-reload, not full-restart")
+	}
+	tunChg := base
+	tunChg.TUN.Enabled = true
+	if !needsCoreFullRestart(base, tunChg) {
+		t.Fatalf("TUN toggle must trigger full restart")
+	}
+	spChg := base
+	spChg.SysProxy.Enabled = true
+	if !needsCoreFullRestart(base, spChg) {
+		t.Fatalf("SysProxy toggle must trigger full restart")
+	}
+	if _, err := extractVerifiedWintunDLL([]byte("not-a-valid-zip"), "amd64"); err == nil {
+		t.Fatalf("expected SHA-256 mismatch error for bogus zip")
+	}
+}

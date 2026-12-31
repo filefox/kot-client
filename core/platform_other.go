@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package main
 
@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type EnvInfo struct {
@@ -98,4 +99,23 @@ func RequestWindowsElevation(_ []string) (bool, bool, error) {
 	return false, false, nil
 }
 
-func WatchParentProcessExit(_ context.Context, _ int, _ func()) {}
+func WatchParentProcessExit(ctx context.Context, appPID int, onExit func()) {
+	if appPID <= 1 || onExit == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := syscall.Kill(appPID, 0); err != nil && err == syscall.ESRCH {
+					onExit()
+					return
+				}
+			}
+		}
+	}()
+}

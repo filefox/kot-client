@@ -1,0 +1,583 @@
+name: Build & Release kot-client
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag / version (leave blank to use package.json version, e.g. v0.4.1-demo)"
+        required: false
+        default: ""
+      kot_ref:
+        description: "filefox/kot branch, tag, or commit to bundle"
+        required: false
+        default: "feat/v3.0"
+      publish_release:
+        description: "Create or overwrite GitHub Release for this version"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-client-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve build metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      semver: ${{ steps.meta.outputs.semver }}
+      kot_ref: ${{ steps.meta.outputs.kot_ref }}
+      publish: ${{ steps.meta.outputs.publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout kot-client
+        uses: actions/checkout@v4
+
+      - name: Resolve version & release flags
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_KOT_REF: ${{ inputs.kot_ref }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME}"
+            PUB="true"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VER="${INPUT_VERSION}"
+            PUB="${INPUT_PUBLISH:-false}"
+          else
+            PKG_VER="$(node -p "require('./package.json').version")"
+            VER="v${PKG_VER}"
+            PUB="${INPUT_PUBLISH:-false}"
+          fi
+          [[ "$VER" == v* ]] || VER="v${VER}"
+          SEMVER="${VER#v}"
+          PRE="false"
+          if [[ "$VER" == *-* ]]; then
+            PRE="true"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "semver=${SEMVER}" >> "$GITHUB_OUTPUT"
+          echo "kot_ref=${INPUT_KOT_REF:-feat/v3.0}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUB}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved: version=${VER} semver=${SEMVER} kot_ref=${INPUT_KOT_REF:-feat/v3.0} publish=${PUB} prerelease=${PRE}"
+
+  build-windows:
+    name: Build Windows (amd64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout kot-client
+        uses: actions/checkout@v4
+        with:
+          path: kot-client
+
+      - name: Checkout kot core
+        uses: actions/checkout@v4
+        with:
+          repository: filefox/kot
+          ref: ${{ needs.prepare.outputs.kot_ref }}
+          token: ${{ secrets.KOT_REPO_TOKEN || github.token }}
+          path: proxy
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: proxy/go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: kot-client/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kot-client/src-tauri
+
+      - name: Sync version into manifests
+        shell: bash
+        working-directory: kot-client
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.SEMVER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = v;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8")
+              .replace(/^version = ".*"$/m, `version = "${v}"`);
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+          '
+
+      - name: Install frontend dependencies
+        working-directory: kot-client
+        run: npm ci
+
+      - name: Build kot.exe, kotctl.exe & verify wintun.dll
+        shell: bash
+        working-directory: kot-client
+        env:
+          TARGETS: windows-amd64
+          KOT_DIR: ${{ github.workspace }}/proxy
+          CLIENT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/build-core.sh
+
+      - name: Build Tauri Windows executable
+        working-directory: kot-client
+        run: npx tauri build --no-bundle --config src-tauri/tauri.windows.conf.json
+
+      - name: Package Windows portable zip
+        shell: pwsh
+        working-directory: kot-client
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, stage-win | Out-Null
+          Copy-Item "src-tauri\target\release\kot-client.exe" "stage-win\kot-client.exe"
+          Copy-Item "src-tauri\binaries\kotctl.exe" "stage-win\kotctl.exe"
+          Copy-Item "src-tauri\binaries\kot.exe" "stage-win\kot.exe"
+          Copy-Item "src-tauri\binaries\wintun.dll" "stage-win\wintun.dll"
+          Copy-Item "LICENSE" "stage-win\LICENSE"
+          Copy-Item "README.md" "stage-win\README.md"
+          $outZip = "dist\kot-client-$env:VERSION-windows-amd64.zip"
+          if (Test-Path $outZip) { Remove-Item $outZip -Force }
+          Compress-Archive -Path "stage-win\*" -DestinationPath $outZip -CompressionLevel Optimal
+          Get-Item $outZip | Format-List Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-amd64
+          path: kot-client/dist/kot-client-*-windows-amd64.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: amd64
+            rust_target: x86_64-apple-darwin
+    runs-on: macos-14
+    steps:
+      - name: Checkout kot-client
+        uses: actions/checkout@v4
+        with:
+          path: kot-client
+
+      - name: Checkout kot core
+        uses: actions/checkout@v4
+        with:
+          repository: filefox/kot
+          ref: ${{ needs.prepare.outputs.kot_ref }}
+          token: ${{ secrets.KOT_REPO_TOKEN || github.token }}
+          path: proxy
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: proxy/go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: kot-client/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kot-client/src-tauri
+          key: macos-${{ matrix.arch }}
+
+      - name: Sync version into manifests
+        working-directory: kot-client
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.SEMVER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = v;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8")
+              .replace(/^version = ".*"$/m, `version = "${v}"`);
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+          '
+
+      - name: Install frontend dependencies
+        working-directory: kot-client
+        run: npm ci
+
+      - name: Build macOS .app.tar.gz and .dmg
+        working-directory: kot-client
+        env:
+          ARCH: ${{ matrix.arch }}
+          KOT_DIR: ${{ github.workspace }}/proxy
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          chmod +x scripts/build-core.sh scripts/build-macos.sh
+          bash scripts/build-macos.sh
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-darwin-${{ matrix.arch }}
+          path: kot-client/dist/kot-client-*-darwin-${{ matrix.arch }}.*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (amd64)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kot-client
+        uses: actions/checkout@v4
+        with:
+          path: kot-client
+
+      - name: Checkout kot core
+        uses: actions/checkout@v4
+        with:
+          repository: filefox/kot
+          ref: ${{ needs.prepare.outputs.kot_ref }}
+          token: ${{ secrets.KOT_REPO_TOKEN || github.token }}
+          path: proxy
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: proxy/go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: kot-client/package-lock.json
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kot-client/src-tauri
+          key: linux-amd64
+
+      - name: Sync version into manifests
+        working-directory: kot-client
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.SEMVER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = v;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8")
+              .replace(/^version = ".*"$/m, `version = "${v}"`);
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+          '
+
+      - name: Run unit tests (kot & kotctl)
+        run: |
+          (cd proxy && go test ./pkg/dns/... ./pkg/inbound/tun/... ./pkg/inbound/sysproxy/... ./pkg/routing/... ./internal/config/...)
+          (cd kot-client/core && go test ./...)
+          node --check kot-client/ui/app.js
+
+      - name: Install frontend dependencies
+        working-directory: kot-client
+        run: npm ci
+
+      - name: Build kot & kotctl (linux/amd64)
+        working-directory: kot-client
+        env:
+          TARGETS: linux-amd64
+          KOT_DIR: ${{ github.workspace }}/proxy
+          CLIENT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash scripts/build-core.sh
+
+      - name: Build Tauri Linux executable
+        working-directory: kot-client
+        run: npx tauri build --no-bundle
+
+      - name: Package Linux tar.gz
+        working-directory: kot-client
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist stage-linux
+          cp src-tauri/target/release/kot-client stage-linux/kot-client
+          cp src-tauri/binaries/kotctl stage-linux/kotctl
+          cp src-tauri/binaries/kot stage-linux/kot
+          cp LICENSE README.md stage-linux/
+          chmod 0755 stage-linux/kot-client stage-linux/kotctl stage-linux/kot
+          tar -C stage-linux -czf "dist/kot-client-${VERSION}-linux-amd64.tar.gz" .
+          ls -lh "dist/kot-client-${VERSION}-linux-amd64.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-amd64
+          path: kot-client/dist/kot-client-*-linux-amd64.tar.gz
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (arm64-v8a APK)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout kot-client
+        uses: actions/checkout@v4
+        with:
+          path: kot-client
+
+      - name: Checkout kot core
+        uses: actions/checkout@v4
+        with:
+          repository: filefox/kot
+          ref: ${{ needs.prepare.outputs.kot_ref }}
+          token: ${{ secrets.KOT_REPO_TOKEN || github.token }}
+          path: proxy
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: proxy/go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: kot-client/package-lock.json
+
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: kot-client/src-tauri
+          key: android-arm64
+
+      - name: Sync version into manifests
+        working-directory: kot-client
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.SEMVER;
+            for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+              const j = JSON.parse(fs.readFileSync(p, "utf8"));
+              j.version = v;
+              fs.writeFileSync(p, JSON.stringify(j, null, 2) + "\n");
+            }
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8")
+              .replace(/^version = ".*"$/m, `version = "${v}"`);
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo);
+            const m = v.match(/^(\d+)\.(\d+)\.(\d+)/);
+            const vcode = m ? (Number(m[1]) * 1000000 + Number(m[2]) * 10000 + Number(m[3]) * 100) : 4000;
+            fs.writeFileSync("src-tauri/gen/android/app/tauri.properties",
+              `// AUTOGENERATED BY CI\ntauri.android.versionName=${v}\ntauri.android.versionCode=${vcode}\n`);
+          '
+
+      - name: Install frontend dependencies
+        working-directory: kot-client
+        run: npm ci
+
+      - name: Build Android Go libraries (libkot.so & libkotctl.so)
+        working-directory: kot-client
+        env:
+          TARGETS: android-arm64
+          KOT_DIR: ${{ github.workspace }}/proxy
+          CLIENT_VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}
+          NDK_HOME: ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: bash scripts/build-core.sh
+
+      - name: Build Android APK
+        working-directory: kot-client
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}
+          NDK_HOME: ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: npx tauri android build --apk --target aarch64
+
+      - name: Align & sign Android APK
+        working-directory: kot-client
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_HOME: ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p dist
+          APK_IN="$(find src-tauri/gen/android/app/build/outputs/apk/universal/release -name '*.apk' -print -quit 2>/dev/null || true)"
+          if [ -z "$APK_IN" ]; then
+            APK_IN="$(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk' -print -quit)"
+          fi
+          if [ -z "$APK_IN" ] || [ ! -f "$APK_IN" ]; then
+            echo "ERROR: built release APK not found" >&2
+            find src-tauri/gen/android/app/build/outputs/apk -maxdepth 4 -ls || true
+            exit 1
+          fi
+
+          BT_DIR="$ANDROID_HOME/build-tools/35.0.0"
+          ALIGNED="/tmp/kot-aligned.apk"
+          OUT_APK="dist/kot-client-${VERSION}-android-arm64.apk"
+          "$BT_DIR/zipalign" -f -p 4 "$APK_IN" "$ALIGNED"
+
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "==> Signing APK with configured release keystore secret"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > /tmp/release.keystore
+            "$BT_DIR/apksigner" sign \
+              --ks /tmp/release.keystore \
+              --ks-pass "pass:${KEYSTORE_PASS}" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --key-pass "pass:${KEY_PASS:-$KEYSTORE_PASS}" \
+              --out "$OUT_APK" \
+              "$ALIGNED"
+            rm -f /tmp/release.keystore
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret not set; signing with ephemeral debug keystore"
+            keytool -genkeypair -v \
+              -keystore /tmp/ci-debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=kot-ci,OU=Dev,O=kot,L=NA,ST=NA,C=US"
+            "$BT_DIR/apksigner" sign \
+              --ks /tmp/ci-debug.keystore \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out "$OUT_APK" \
+              "$ALIGNED"
+            rm -f /tmp/ci-debug.keystore
+          fi
+
+          "$BT_DIR/apksigner" verify --print-certs "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-arm64
+          path: kot-client/dist/kot-client-*-android-arm64.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate SHA256SUMS & Publish Release
+    needs: [prepare, build-windows, build-macos, build-linux, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          rm -f SHA256SUMS.txt
+          LC_ALL=C sha256sum kot-client-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kot-client-${{ needs.prepare.outputs.version }}-all-platforms
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ needs.prepare.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.version }}
+          PRE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "==> Updating existing GitHub Release $TAG"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            echo "==> Creating GitHub Release $TAG (prerelease=$PRE)"
+            EXTRA_ARGS=""
+            if [ "$PRE" = "true" ]; then
+              EXTRA_ARGS="--prerelease"
+            fi
+            gh release create "$TAG" dist/* \
+              --title "kot-client $TAG" \
+              --generate-notes \
+              $EXTRA_ARGS
+          fi

@@ -18,6 +18,52 @@ CLIENT_COMMIT="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo "
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 KOT_LDFLAGS="-s -w -X main.commit=${KOT_COMMIT} -X main.buildDate=${BUILD_DATE}"
 CTL_LDFLAGS="-s -w -X main.commit=${CLIENT_COMMIT} -X main.buildDate=${BUILD_DATE}"
+if [ -n "${KOT_VERSION:-}" ]; then
+  KOT_LDFLAGS="$KOT_LDFLAGS -X main.version=${KOT_VERSION}"
+fi
+if [ -n "${CLIENT_VERSION:-}" ]; then
+  CTL_LDFLAGS="$CTL_LDFLAGS -X main.version=${CLIENT_VERSION}"
+fi
+
+WINTUN_URL="https://www.wintun.net/builds/wintun-0.14.1.zip"
+WINTUN_ZIP_SHA256="07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+WINTUN_AMD64_SHA256="e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce"
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+ensure_wintun_amd64() {
+  local dst="$BIN_DIR/wintun.dll"
+  if [ -f "$dst" ] && [ "$(sha256_file "$dst")" = "$WINTUN_AMD64_SHA256" ]; then
+    return 0
+  fi
+  if [ -n "${WINTUN_DLL:-}" ] && [ -f "$WINTUN_DLL" ] && [ "$(sha256_file "$WINTUN_DLL")" = "$WINTUN_AMD64_SHA256" ]; then
+    cp "$WINTUN_DLL" "$dst"
+    return 0
+  fi
+  local cache_zip="${WINTUN_CACHE_ZIP:-$ROOT_DIR/.cache/wintun-0.14.1.zip}"
+  mkdir -p "$(dirname "$cache_zip")"
+  if [ ! -f "$cache_zip" ] || [ "$(sha256_file "$cache_zip")" != "$WINTUN_ZIP_SHA256" ]; then
+    echo "==> Downloading official Wintun 0.14.1..."
+    curl -fSL "$WINTUN_URL" -o "$cache_zip"
+    if [ "$(sha256_file "$cache_zip")" != "$WINTUN_ZIP_SHA256" ]; then
+      echo "ERROR: wintun-0.14.1.zip SHA-256 mismatch" >&2
+      rm -f "$cache_zip"
+      exit 1
+    fi
+  fi
+  unzip -p "$cache_zip" wintun/bin/amd64/wintun.dll > "$dst"
+  if [ "$(sha256_file "$dst")" != "$WINTUN_AMD64_SHA256" ]; then
+    echo "ERROR: extracted wintun.dll SHA-256 mismatch" >&2
+    rm -f "$dst"
+    exit 1
+  fi
+}
 
 build_windows() {
   mkdir -p "$BIN_DIR"
@@ -25,7 +71,8 @@ build_windows() {
   (cd "$KOT_DIR" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$KOT_LDFLAGS" -o "$BIN_DIR/kot.exe" ./cmd/kot)
   echo "==> Building kotctl.exe (windows/amd64, commit=${CLIENT_COMMIT})"
   (cd "$ROOT_DIR/core" && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="$CTL_LDFLAGS" -o "$BIN_DIR/kotctl.exe" .)
-  ls -lh "$BIN_DIR/kot.exe" "$BIN_DIR/kotctl.exe"
+  ensure_wintun_amd64
+  ls -lh "$BIN_DIR/kot.exe" "$BIN_DIR/kotctl.exe" "$BIN_DIR/wintun.dll"
 }
 
 build_linux() {

@@ -581,9 +581,13 @@ func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings, r
 	if single {
 		rt.Routing.Balancer = "fallback"
 	}
-	if runtime.GOOS == "windows" && !IsPrivileged() {
+	if (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && !IsPrivileged() {
 		if downgradeUnprivilegedWindowsTransport(&rt) {
-			s.logs.Add("kotctl", "未获取 Windows 管理员权限，运行时已将 Fake-TCP 降级为自动模式（Tier-2 UDP -> Tier-3 XHTTP）")
+			if runtime.GOOS == "darwin" {
+				s.logs.Add("kotctl", "macOS 非 root 模式，运行时已将 Fake-TCP 自动降级为免提权模式（Tier-2 UDP -> Tier-3 XHTTP）")
+			} else {
+				s.logs.Add("kotctl", "未获取 Windows 管理员权限，运行时已将 Fake-TCP 降级为自动模式（Tier-2 UDP -> Tier-3 XHTTP）")
+			}
 		}
 	}
 	if resolvePorts {
@@ -644,7 +648,7 @@ func (s *Supervisor) terminatePID(pid int) {
 		if !strings.Contains(cmdline, "libkot.so") && !strings.Contains(cmdline, "/kot\x00") {
 			return
 		}
-	} else if runtime.GOOS == "windows" {
+	} else if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		if !IsKotPID(pid) {
 			return
 		}
@@ -760,11 +764,43 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	useRoot := runtime.GOOS == "android" && settings.AndroidUseRoot && !IsPrivileged() && !skipRootRetry &&
 		(cfg.Transport == "" || cfg.Transport == "auto" || cfg.Transport == "faketcp")
 	effectivePriv := IsPrivileged() || useRoot
-	winUnprivDowngrade := runtime.GOOS == "windows" && !effectivePriv
-	skipRawProbe := winUnprivDowngrade || (!effectivePriv && settings.RawPrivChecked && !settings.RawPrivAvailable)
+	if (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && cfg.TUN.Enabled && !effectivePriv {
+		errMsg := "Windows 启用 TUN 虚拟网卡需要管理员权限，请以管理员身份重新启动 kot-client"
+		if runtime.GOOS == "darwin" {
+			errMsg = "macOS 启用 TUN 虚拟网卡需要管理员权限，请使用 sudo 运行或切换为免提权的系统代理模式"
+		}
+		err := errors.New(errMsg)
+		s.mu.Lock()
+		s.state = StateError
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		s.logs.Add("kotctl", err.Error())
+		return err
+	}
+	wintunPath := ""
+	if runtime.GOOS == "windows" {
+		wp, werr := ensureWintunDLL(context.Background(), s.dataDir, bin, cfg.TUN.Enabled, func(msg string) {
+			s.logs.Add("kotctl", msg)
+		})
+		if werr != nil {
+			s.mu.Lock()
+			s.state = StateError
+			s.lastErr = werr.Error()
+			s.mu.Unlock()
+			s.logs.Add("kotctl", werr.Error())
+			return werr
+		}
+		wintunPath = wp
+	}
+	unprivDesktopDowngrade := (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && !effectivePriv
+	skipRawProbe := unprivDesktopDowngrade || (!effectivePriv && settings.RawPrivChecked && !settings.RawPrivAvailable)
 	skipRawReason := settings.RawPrivReason
-	if winUnprivDowngrade {
-		skipRawReason = "Windows 未授予管理员权限，自动降级至 Tier-2 UDP / Tier-3 XHTTP"
+	if unprivDesktopDowngrade {
+		if runtime.GOOS == "darwin" {
+			skipRawReason = "macOS 未授予 root 权限，自动降级至 Tier-2 UDP / Tier-3 XHTTP"
+		} else {
+			skipRawReason = "Windows 未授予管理员权限，自动降级至 Tier-2 UDP / Tier-3 XHTTP"
+		}
 	}
 
 	autoFW := effectivePriv && cfg.Transport != "udp" && cfg.Transport != "xhttp"
@@ -795,6 +831,9 @@ func (s *Supervisor) Start(settings AppSettings) error {
 				"KOT_SKIP_RAW_PROBE=1",
 				"KOT_SKIP_RAW_PROBE_REASON="+skipRawReason,
 			)
+		}
+		if wintunPath != "" {
+			extraEnv = append(extraEnv, "KOT_WINTUN_DLL="+wintunPath)
 		}
 		if runtime.GOOS == "android" && strings.TrimSpace(settings.AndroidDNS) != "" {
 			extraEnv = append(extraEnv, "KOT_DNS_SERVERS="+settings.AndroidDNS)

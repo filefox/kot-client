@@ -109,6 +109,23 @@ fn update_tray_speed(_app: tauri::AppHandle, _rx_bps: f64, _tx_bps: f64, _runnin
     tray::update_speed(&_app, _rx_bps, _tx_bps, _running);
 }
 
+#[cfg(desktop)]
+fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid]).status();
+        for _ in 0..25 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) {
     #[cfg(desktop)]
@@ -117,8 +134,7 @@ fn exit_app(app: tauri::AppHandle) {
         if let Some(state) = app.try_state::<DaemonState>() {
             if let Ok(mut guard) = state.child.lock() {
                 if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                 }
             }
         }
@@ -181,6 +197,53 @@ pub fn run() {
             });
             app.manage(tray::TrayState::default());
             let _ = tray::setup_tray(app.handle());
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+                if let (Ok(app_menu), Ok(edit_menu), Ok(win_menu)) = (
+                    Submenu::with_items(
+                        app,
+                        "kot",
+                        true,
+                        &[
+                            &PredefinedMenuItem::about(app, None, None)?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::hide(app, None)?,
+                            &PredefinedMenuItem::hide_others(app, None)?,
+                            &PredefinedMenuItem::show_all(app, None)?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::quit(app, None)?,
+                        ],
+                    ),
+                    Submenu::with_items(
+                        app,
+                        "Edit",
+                        true,
+                        &[
+                            &PredefinedMenuItem::undo(app, None)?,
+                            &PredefinedMenuItem::redo(app, None)?,
+                            &PredefinedMenuItem::separator(app)?,
+                            &PredefinedMenuItem::cut(app, None)?,
+                            &PredefinedMenuItem::copy(app, None)?,
+                            &PredefinedMenuItem::paste(app, None)?,
+                            &PredefinedMenuItem::select_all(app, None)?,
+                        ],
+                    ),
+                    Submenu::with_items(
+                        app,
+                        "Window",
+                        true,
+                        &[
+                            &PredefinedMenuItem::minimize(app, None)?,
+                            &PredefinedMenuItem::close_window(app, None)?,
+                        ],
+                    ),
+                ) {
+                    if let Ok(menu) = Menu::with_items(app, &[&app_menu, &edit_menu, &win_menu]) {
+                        let _ = app.set_menu(menu);
+                    }
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -195,14 +258,25 @@ pub fn run() {
         .expect("error while building kot-client");
 
     app.run(|_app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } = &event
+        {
+            use tauri::Manager;
+            if let Some(w) = _app_handle.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }
         #[cfg(desktop)]
         if let tauri::RunEvent::Exit = event {
             use tauri::Manager;
             if let Some(state) = _app_handle.try_state::<DaemonState>() {
                 if let Ok(mut guard) = state.child.lock() {
                     if let Some(mut child) = guard.take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_child(&mut child);
                     }
                 }
             }

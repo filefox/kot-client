@@ -855,11 +855,22 @@ func selectClientAsset(assets []ghReleaseAsset, plat, arch, androidABI string) (
 			}
 		}
 	case "darwin":
+		archKeys := []string{arch}
+		switch arch {
+		case "arm64":
+			archKeys = []string{"arm64", "aarch64"}
+		case "amd64":
+			archKeys = []string{"amd64", "x86_64", "x64"}
+		}
+		archKeys = append(archKeys, "universal")
 		for _, ext := range []string{".tar.gz", ".dmg"} {
-			for i := range assets {
-				low := strings.ToLower(assets[i].Name)
-				if (strings.Contains(low, "darwin") || strings.Contains(low, "macos")) && strings.Contains(low, arch) && strings.HasSuffix(low, ext) {
-					return &assets[i], checksums
+			for _, ak := range archKeys {
+				for i := range assets {
+					low := strings.ToLower(assets[i].Name)
+					if (strings.Contains(low, "darwin") || strings.Contains(low, "macos") || strings.HasSuffix(low, ".dmg")) &&
+						strings.Contains(low, ak) && strings.HasSuffix(low, ext) {
+						return &assets[i], checksums
+					}
 				}
 			}
 		}
@@ -1421,6 +1432,9 @@ func (u *Updater) applyCoreUpdate(st UpdateStatusSnapshot) (ApplyUpdateResult, e
 		u.setError("安装新内核失败: " + err.Error())
 		return ApplyUpdateResult{}, err
 	}
+	if u.platform == "windows" {
+		_ = copyOptionalWintunFromArchive(st.DownloadedPath, dst)
+	}
 
 	// If KotBinaryPath was previously pinned to an older bundled path, clear it so ManagedCoreBinaryPath takes effect.
 	if ds.KotBinaryPath != "" && ds.KotBinaryPath != dst && u.saveSettings != nil {
@@ -1475,6 +1489,22 @@ func (u *Updater) applyClientUpdate(st UpdateStatusSnapshot) (ApplyUpdateResult,
 		}, nil
 	}
 
+	// macOS DMG installer: mount/open in Finder for drag-to-Applications install.
+	if u.platform == "darwin" && strings.HasSuffix(strings.ToLower(st.DownloadedPath), ".dmg") {
+		_ = exec.Command("open", st.DownloadedPath).Start()
+		u.mu.Lock()
+		u.snap.State = "applied"
+		u.snap.Message = fmt.Sprintf("已打开 %s 安装镜像，请将 kot.app 拖入应用程序文件夹", st.DownloadedVersion)
+		u.mu.Unlock()
+		return ApplyUpdateResult{
+			OK:      true,
+			Action:  "macos_open_dmg",
+			Target:  "client",
+			Version: st.DownloadedVersion,
+			Message: "已打开 DMG 镜像，请拖入应用程序完成更新",
+		}, nil
+	}
+
 	// Desktop self-update (Windows / Linux / macOS)
 	stageDir := filepath.Join(u.updatesDir(), fmt.Sprintf("client-stage-%d", time.Now().UnixNano()))
 	if err := os.MkdirAll(stageDir, 0o755); err != nil {
@@ -1492,6 +1522,34 @@ func (u *Updater) applyClientUpdate(st UpdateStatusSnapshot) (ApplyUpdateResult,
 		_ = os.RemoveAll(stageDir)
 		u.setError(err.Error())
 		return ApplyUpdateResult{}, err
+	}
+
+	// macOS .app bundle in-place replacement (e.g. /Applications/kot.app).
+	if u.platform == "darwin" {
+		if stagedBundle := findAppBundleRecursive(stageDir); stagedBundle != "" {
+			targetBundle := resolveMacOSAppBundle(launchBin)
+			if targetBundle != "" {
+				if u.sup != nil {
+					_ = u.sup.Stop()
+				}
+				if err := u.spawnMacOSBundleApplyHelper(stagedBundle, stageDir, targetBundle); err != nil {
+					u.setError("启动 macOS 自动更新脚本失败: " + err.Error())
+					return ApplyUpdateResult{}, err
+				}
+				u.mu.Lock()
+				u.snap.State = "applied"
+				u.snap.Message = fmt.Sprintf("正在替换 %s 并重启应用...", st.DownloadedVersion)
+				u.mu.Unlock()
+				u.logf("spawned macOS .app self-update helper for %s (bundle=%s)", st.DownloadedVersion, targetBundle)
+				return ApplyUpdateResult{
+					OK:      true,
+					Action:  "exit_and_relaunch",
+					Target:  "client",
+					Version: st.DownloadedVersion,
+					Message: "更新脚本已就绪，应用即将重启完成更新",
+				}, nil
+			}
+		}
 	}
 
 	// Verify expected executables exist in staging dir before stopping anything.
@@ -1581,6 +1639,82 @@ func (u *Updater) spawnDesktopApplyHelper(stagedDir, installDir, launchBin strin
 	cmd := exec.Command("/bin/sh", scriptPath)
 	detachProcess(cmd)
 	return cmd.Start()
+}
+
+func resolveMacOSAppBundle(binPath string) string {
+	cur := filepath.Clean(strings.TrimSpace(binPath))
+	for i := 0; i < 8 && cur != "" && cur != "/" && cur != "."; i++ {
+		if strings.HasSuffix(strings.ToLower(cur), ".app") {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func findAppBundleRecursive(root string) string {
+	var found string
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".app") {
+			found = p
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func (u *Updater) spawnMacOSBundleApplyHelper(stagedBundle, stageRoot, targetBundle string) error {
+	ctlPID := os.Getpid()
+	appPID := u.appPID
+	scriptPath := filepath.Join(u.updatesDir(), "apply-macos-update.sh")
+	script := buildMacOSAppUpdateScript(stagedBundle, stageRoot, targetBundle, appPID, ctlPID)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		return err
+	}
+	cmd := exec.Command("/bin/sh", scriptPath)
+	detachProcess(cmd)
+	return cmd.Start()
+}
+
+func buildMacOSAppUpdateScript(stagedBundle, stageRoot, targetBundle string, appPID, ctlPID int) string {
+	return fmt.Sprintf(`#!/bin/sh
+set -eu
+SRC_APP=%s
+STAGE_ROOT=%s
+DST_APP=%s
+for i in $(seq 1 40); do
+  ALIVE=0
+  if [ %d -gt 0 ] && kill -0 %d 2>/dev/null; then ALIVE=1; fi
+  if [ %d -gt 0 ] && kill -0 %d 2>/dev/null; then ALIVE=1; fi
+  [ "$ALIVE" -eq 0 ] && break
+  sleep 0.3
+done
+BAK_APP="${DST_APP}.bak"
+rm -rf "$BAK_APP" 2>/dev/null || true
+if [ -d "$DST_APP" ]; then
+  mv "$DST_APP" "$BAK_APP"
+fi
+if mv "$SRC_APP" "$DST_APP" 2>/dev/null || cp -R "$SRC_APP" "$DST_APP"; then
+  xattr -dr com.apple.quarantine "$DST_APP" 2>/dev/null || true
+  chmod +x "$DST_APP/Contents/MacOS/"* "$DST_APP/Contents/Resources/kot" "$DST_APP/Contents/Resources/kotctl" 2>/dev/null || true
+  rm -rf "$BAK_APP" 2>/dev/null || true
+else
+  if [ -d "$BAK_APP" ] && [ ! -d "$DST_APP" ]; then
+    mv "$BAK_APP" "$DST_APP" 2>/dev/null || true
+  fi
+  exit 1
+fi
+open -n "$DST_APP" >/dev/null 2>&1 || true
+rm -rf "$STAGE_ROOT" 2>/dev/null || true
+`, shSingleQuote(stagedBundle), shSingleQuote(stageRoot), shSingleQuote(targetBundle), appPID, appPID, ctlPID, ctlPID)
 }
 
 func psSingleQuote(s string) string {
@@ -1850,6 +1984,18 @@ func extractAllFilesFromArchive(archivePath, dstDir string) error {
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			_ = os.MkdirAll(target, 0o755)
+		case tar.TypeSymlink:
+			linkTarget := filepath.Clean(filepath.Join(filepath.Dir(target), hdr.Linkname))
+			if !strings.HasPrefix(linkTarget, cleanRoot) {
+				return fmt.Errorf("拒绝解压越界软链接: %s -> %s", hdr.Name, hdr.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(hdr.Linkname, target); err != nil {
+				return err
+			}
 		case tar.TypeReg:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err

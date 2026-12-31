@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -395,6 +396,14 @@ func (s *ControlServer) handleLogsStream(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func needsCoreFullRestart(prev, next KotConfig) bool {
+	return !reflect.DeepEqual(prev.TUN, next.TUN) ||
+		!reflect.DeepEqual(prev.SysProxy, next.SysProxy) ||
+		!reflect.DeepEqual(prev.Mixed, next.Mixed) ||
+		!reflect.DeepEqual(prev.DNS, next.DNS) ||
+		!reflect.DeepEqual(prev.TProxy, next.TProxy)
+}
+
 func (s *ControlServer) saveAndMaybeReload(kc KotConfig, reload bool) ([]byte, error) {
 	ds := s.Settings()
 	raw, err := SaveKotConfig(ds.KotConfigPath, kc)
@@ -403,6 +412,7 @@ func (s *ControlServer) saveAndMaybeReload(kc KotConfig, reload bool) ([]byte, e
 	}
 	kc.Normalize()
 	s.mu.Lock()
+	prevCfg := s.kotCfg
 	s.kotCfg = kc
 	s.kotExists = true
 	s.mu.Unlock()
@@ -410,8 +420,14 @@ func (s *ControlServer) saveAndMaybeReload(kc KotConfig, reload bool) ([]byte, e
 		s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))
 	}
 	if reload {
-		if err := s.sup.HotReload(ds); err != nil {
-			return raw, err
+		var rerr error
+		if needsCoreFullRestart(prevCfg, kc) && s.sup.Status(ds.KotBinaryPath).State == StateRunning {
+			rerr = s.sup.Restart(ds)
+		} else {
+			rerr = s.sup.HotReload(ds)
+		}
+		if rerr != nil {
+			return raw, rerr
 		}
 		if s.tunBridge != nil {
 			s.tunBridge.UpdateMixedListen(s.sup.ActualMixedListen(kc.Mixed.Listen))

@@ -3,7 +3,8 @@
   "bundle": {
     "resources": {
       "binaries/kot.exe": "kot.exe",
-      "binaries/kotctl.exe": "kotctl.exe"
+      "binaries/kotctl.exe": "kotctl.exe",
+      "binaries/wintun.dll": "wintun.dll"
     }
   }
 }

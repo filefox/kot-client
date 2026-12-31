@@ -16,3 +16,4 @@ client.yaml
 dist/
 bin/
 ui-profile/
+.cache/

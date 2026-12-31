@@ -407,3 +407,35 @@ func TestUpdaterRateLimitFallbackToWebAndETag(t *testing.T) {
 		t.Fatalf("expected api.github.com to be bypassed during rate-limit backoff (hits %d -> %d)", prevAPIHits, apiHits)
 	}
 }
+
+func TestMacOSUpdaterSelectionAndBundleHelpers(t *testing.T) {
+	assets := []ghReleaseAsset{
+		{Name: "kot-client-v0.4.1-darwin-aarch64.dmg"},
+		{Name: "kot-client-v0.4.1-darwin-arm64.tar.gz"},
+		{Name: "kot-client-v0.4.1-macos-universal.tar.gz"},
+		{Name: "SHA256SUMS.txt"},
+	}
+	aArm, sums := selectClientAsset(assets, "darwin", "arm64", "")
+	if aArm == nil || aArm.Name != "kot-client-v0.4.1-darwin-arm64.tar.gz" || sums == nil {
+		t.Fatalf("expected darwin arm64 .tar.gz preferred over .dmg, got %+v", aArm)
+	}
+	// Intel Mac should fall back to universal .tar.gz when amd64 asset is absent.
+	aIntel, _ := selectClientAsset(assets, "darwin", "amd64", "")
+	if aIntel == nil || aIntel.Name != "kot-client-v0.4.1-macos-universal.tar.gz" {
+		t.Fatalf("expected universal fallback for darwin/amd64, got %+v", aIntel)
+	}
+
+	if got := resolveMacOSAppBundle("/Applications/kot.app/Contents/MacOS/kot-client"); got != "/Applications/kot.app" {
+		t.Fatalf("resolveMacOSAppBundle = %q", got)
+	}
+	if got := resolveMacOSAppBundle("/usr/local/bin/kot-client"); got != "" {
+		t.Fatalf("expected empty bundle path for flat binary, got %q", got)
+	}
+
+	script := buildMacOSAppUpdateScript("/tmp/stage/kot.app", "/tmp/stage", "/Applications/kot.app", 123, 456)
+	for _, want := range []string{"SRC_APP='/tmp/stage/kot.app'", "DST_APP='/Applications/kot.app'", "xattr -dr com.apple.quarantine", `open -n "$DST_APP"`} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("expected macOS update script to contain %q", want)
+		}
+	}
+}
