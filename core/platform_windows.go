@@ -114,6 +114,25 @@ func RequestDesktopElevation(args []string) (bool, bool, error) {
 	return RequestWindowsElevation(args)
 }
 
+// WaitForProcessExit waits up to timeout for pid to exit before binding ports.
+func WaitForProcessExit(pid int, timeout time.Duration) {
+	if pid <= 0 {
+		return
+	}
+	hProc, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(hProc)
+	ms := uint32(timeout.Milliseconds())
+	if ms == 0 {
+		ms = 5000
+	}
+	_, _ = windows.WaitForSingleObject(hProc, ms)
+}
+
+func MatchParentDirOwnership(_ string) {}
+
 // WatchParentProcessExit monitors the desktop GUI parent PID (passed via -app-pid)
 // so an elevated kotctl.exe shuts down gracefully when the unelevated GUI exits.
 func WatchParentProcessExit(ctx context.Context, pid int, onExit func()) {

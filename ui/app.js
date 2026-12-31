@@ -381,8 +381,9 @@
       $("banners").querySelectorAll("[data-upd-open]").forEach((b) => b.onclick = () => openExternal(b.dataset.updOpen));
       $("banners").querySelectorAll("[data-upd-cancel-auto]").forEach((b) => b.onclick = () => cancelAutoApply(b.dataset.updCancelAuto));
       $("banners").querySelectorAll("[data-elevate-btn]").forEach((b) => b.onclick = async () => {
+        const origLabel = b.textContent || "🛡️ 授权管理员权限";
         b.disabled = true;
-        b.textContent = "等待授权...";
+        b.textContent = "等待系统授权...";
         try {
           const r = await api("/api/control/elevate", { method: "POST" });
           if (r?.already_privileged) {
@@ -390,13 +391,35 @@
             refreshStatus();
             return;
           }
+          b.textContent = "正在切换特权进程...";
           toast("授权成功，正在切换为特权守护进程...");
-          setTimeout(() => { refreshStatus(); loadConfig(); }, 1800);
-          setTimeout(() => { refreshStatus(); }, 3500);
+          let switched = false;
+          for (let i = 0; i < 38; i++) {
+            await new Promise((res) => setTimeout(res, 400));
+            try {
+              const nextState = await api("/api/status");
+              if (nextState?.env?.is_admin) {
+                state = nextState;
+                renderStatus();
+                loadConfig();
+                initLogs();
+                toast("已切换为管理员特权模式");
+                switched = true;
+                break;
+              }
+            } catch {}
+          }
+          if (!switched) {
+            b.disabled = false;
+            b.textContent = origLabel;
+            toast("切换特权守护进程超时，请检查日志目录中的 elevated-kotctl.log 后重试", "err");
+            refreshStatus();
+            initLogs();
+          }
         } catch (e) {
           toast(e.message, "err");
           b.disabled = false;
-          b.textContent = "🛡️ 授权管理员权限";
+          b.textContent = origLabel;
         }
       });
     }

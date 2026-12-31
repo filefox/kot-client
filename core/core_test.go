@@ -826,3 +826,62 @@ func TestNeedsCoreFullRestartAndWintunLookup(t *testing.T) {
 		t.Fatalf("expected SHA-256 mismatch error for bogus zip")
 	}
 }
+
+func TestDarwinLaunchDaemonElevationHelpers(t *testing.T) {
+	args := []string{
+		"-data-dir", "/Users/alice/Library/Application Support/kot",
+		"-listen", "127.0.0.1:18082",
+		"-no-elevate",
+		"-wait-pid", "4242",
+		"-kot-bin", "/Users/alice/Downloads/kot.app/Contents/Resources/kot",
+		"-app-bin", "/Users/alice/Downloads/kot.app/Contents/MacOS/kot-client",
+		"-app-pid", "4200",
+		"-auto-start",
+	}
+	stagedCtl := "/Library/Application Support/kot/elevated/kotctl"
+	stagedKot := "/Library/Application Support/kot/elevated/kot"
+	daemonArgs, dataDir, origKot := prepareDarwinElevateArgs(args, stagedCtl, stagedKot)
+	if dataDir != "/Users/alice/Library/Application Support/kot" {
+		t.Fatalf("unexpected dataDir: %q", dataDir)
+	}
+	if origKot != "/Users/alice/Downloads/kot.app/Contents/Resources/kot" {
+		t.Fatalf("unexpected origKot: %q", origKot)
+	}
+	if len(daemonArgs) == 0 || daemonArgs[0] != stagedCtl {
+		t.Fatalf("expected staged kotctl as argv[0], got %+v", daemonArgs)
+	}
+	joined := strings.Join(daemonArgs, "\x00")
+	if !strings.Contains(joined, "-kot-bin\x00"+stagedKot) {
+		t.Fatalf("expected -kot-bin rewritten to staged path, got %+v", daemonArgs)
+	}
+	if !strings.Contains(joined, "-wait-pid\x004242") {
+		t.Fatalf("expected -wait-pid preserved, got %+v", daemonArgs)
+	}
+
+	plist := buildDarwinLaunchDaemonPlist(darwinLaunchDaemonLabel, append(daemonArgs, "a&b<c>"), dataDir+"/elevated-kotctl.log")
+	for _, want := range []string{
+		"<string>io.github.filefox.kot.ctl</string>",
+		"<string>/Users/alice/Library/Application Support/kot</string>",
+		"<string>a&amp;b&lt;c&gt;</string>",
+		"<key>RunAtLoad</key>\n  <false/>",
+		"<key>KeepAlive</key>\n  <false/>",
+		"<key>StandardErrorPath</key>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	sh := buildDarwinElevateShellScript("/Users/alice/Downloads/kot.app/Contents/Resources/kotctl", origKot, "/tmp/test.plist", dataDir+"/elevated-kotctl.log")
+	for _, want := range []string{
+		"/bin/launchctl bootout system/io.github.filefox.kot.ctl",
+		"rm -f '/Library/Application Support/kot/elevated/kotctl'",
+		"rm -f '/Library/Application Support/kot/elevated/kot'",
+		"/bin/launchctl bootstrap system '/Library/LaunchDaemons/io.github.filefox.kot.ctl.plist'",
+		"/bin/launchctl kickstart -k system/io.github.filefox.kot.ctl",
+	} {
+		if !strings.Contains(sh, want) {
+			t.Fatalf("elevate shell script missing %q:\n%s", want, sh)
+		}
+	}
+}

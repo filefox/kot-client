@@ -953,7 +953,9 @@ func (s *Supervisor) Start(settings AppSettings) error {
 	s.lastSettings = settings
 	s.startedAt = time.Now()
 	s.mu.Unlock()
-	_ = os.WriteFile(s.pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	pidPath := s.pidFilePath()
+	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+	MatchParentDirOwnership(pidPath)
 
 	modeDesc := "unprivileged"
 	if effectivePriv {

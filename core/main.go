@@ -9,8 +9,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var (
@@ -32,6 +34,7 @@ func main() {
 	tunMTU := flag.Int("tun-mtu", 1500, "MTU for Android gVisor TUN bridge")
 	autoStart := flag.Bool("auto-start", false, "auto-start kot core when client.yaml has endpoints")
 	noElevate := flag.Bool("no-elevate", false, "skip Windows UAC startup elevation prompt")
+	waitPID := flag.Int("wait-pid", 0, "optional PID of exiting kotctl process to wait for before binding")
 	flag.Parse()
 
 	var uacDeclined bool
@@ -43,6 +46,9 @@ func main() {
 		}
 		uacDeclined = declined
 		uacErr = err
+	}
+	if *waitPID > 0 && *waitPID != os.Getpid() {
+		WaitForProcessExit(*waitPID, 10*time.Second)
 	}
 
 	if *token == "" {
@@ -142,6 +148,7 @@ func main() {
 			"-data-dir", *dataDir,
 			"-listen", *listen,
 			"-no-elevate",
+			"-wait-pid", strconv.Itoa(os.Getpid()),
 		}
 		if strings.TrimSpace(*kotBin) != "" {
 			relaunchArgs = append(relaunchArgs, "-kot-bin", strings.TrimSpace(*kotBin))

@@ -104,6 +104,34 @@ func RequestDesktopElevation(_ []string) (bool, bool, error) {
 	return false, false, errors.New("当前系统请使用 sudo 启动以获取 root 权限")
 }
 
+func WaitForProcessExit(pid int, timeout time.Duration) {
+	if pid <= 1 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func MatchParentDirOwnership(path string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	dirInfo, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	st, ok := dirInfo.Sys().(*syscall.Stat_t)
+	if !ok || st == nil || st.Uid == 0 {
+		return
+	}
+	_ = os.Lchown(path, int(st.Uid), int(st.Gid))
+}
+
 func WatchParentProcessExit(ctx context.Context, appPID int, onExit func()) {
 	if appPID <= 1 || onExit == nil {
 		return

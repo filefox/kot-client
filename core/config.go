@@ -719,7 +719,12 @@ func SaveAppSettings(dataDir string, s AppSettings) error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	MatchParentDirOwnership(tmp)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	MatchParentDirOwnership(path)
+	return nil
 }
 
 func DefaultKotConfig() KotConfig {
@@ -1360,7 +1365,9 @@ func AtomicWriteWithBackup(path string, data []byte) error {
 	}
 	if existing, err := os.ReadFile(path); err == nil {
 		bak := fmt.Sprintf("%s.bak.%s", path, time.Now().Format("20060102150405"))
-		_ = os.WriteFile(bak, existing, 0o600)
+		if err := os.WriteFile(bak, existing, 0o600); err == nil {
+			MatchParentDirOwnership(bak)
+		}
 		matches, _ := filepath.Glob(path + ".bak.*")
 		sort.Sort(sort.Reverse(sort.StringSlice(matches)))
 		for _, old := range matches[min(5, len(matches)):] {
@@ -1371,10 +1378,12 @@ func AtomicWriteWithBackup(path string, data []byte) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
+	MatchParentDirOwnership(tmp)
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	MatchParentDirOwnership(path)
 	return nil
 }
 

@@ -167,12 +167,15 @@ func RequestWindowsElevation(_ []string) (bool, bool, error) {
 func appleScriptQuote(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, "\r", `\r`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
 	return `"` + s + `"`
 }
 
 // RequestDesktopElevation prompts macOS native TouchID / Administrator password
-// via osascript and relaunches kotctl as root in the background while preserving
-// the original user's -data-dir and -app-pid.
+// via osascript and launches kotctl as a root launchd service (RunAtLoad=false,
+// KeepAlive=false) so macOS does not reap the daemon when the temporary
+// authorization shell exits.
 func RequestDesktopElevation(args []string) (launched bool, declined bool, err error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -181,12 +184,39 @@ func RequestDesktopElevation(args []string) (launched bool, declined bool, err e
 	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
 		exe = resolved
 	}
-	var parts []string
-	parts = append(parts, shellQuote(exe))
-	for _, a := range args {
-		parts = append(parts, shellQuote(a))
+
+	stagedKotctl := filepath.Join(darwinElevatedBinDir, "kotctl")
+	stagedKot := filepath.Join(darwinElevatedBinDir, "kot")
+	daemonArgs, dataDir, origKotBin := prepareDarwinElevateArgs(args, stagedKotctl, stagedKot)
+	if origKotBin != "" {
+		if resolved, rerr := filepath.EvalSymlinks(origKotBin); rerr == nil {
+			origKotBin = resolved
+		}
+		if fi, serr := os.Stat(origKotBin); serr != nil || fi.IsDir() {
+			origKotBin = ""
+			daemonArgs, dataDir, _ = prepareDarwinElevateArgs(args, stagedKotctl, "")
+		}
 	}
-	shCmd := "nohup " + strings.Join(parts, " ") + " >/dev/null 2>&1 </dev/null &"
+
+	logPath := "/tmp/kot-elevated-kotctl.log"
+	if strings.TrimSpace(dataDir) != "" {
+		logPath = filepath.Join(dataDir, "elevated-kotctl.log")
+	}
+	plistContent := buildDarwinLaunchDaemonPlist(darwinLaunchDaemonLabel, daemonArgs, logPath)
+	tmpFile, err := os.CreateTemp("", "kot-launchd-*.plist")
+	if err != nil {
+		return false, false, fmt.Errorf("创建临时 plist 失败: %w", err)
+	}
+	tmpPlist := tmpFile.Name()
+	defer os.Remove(tmpPlist)
+	if _, err := tmpFile.WriteString(plistContent); err != nil {
+		_ = tmpFile.Close()
+		return false, false, fmt.Errorf("写入临时 plist 失败: %w", err)
+	}
+	_ = tmpFile.Close()
+	_ = os.Chmod(tmpPlist, 0o644)
+
+	shCmd := buildDarwinElevateShellScript(exe, origKotBin, tmpPlist, logPath)
 	script := fmt.Sprintf("do shell script %s with administrator privileges", appleScriptQuote(shCmd))
 	out, runErr := exec.Command("/usr/bin/osascript", "-e", script).CombinedOutput()
 	if runErr != nil {
@@ -203,6 +233,38 @@ func RequestDesktopElevation(args []string) (launched bool, declined bool, err e
 	return true, false, nil
 }
 
+// WaitForProcessExit waits up to timeout for pid to terminate so an elevated
+// kotctl does not race with the exiting unprivileged kotctl on ports or kot.pid.
+func WaitForProcessExit(pid int, timeout time.Duration) {
+	if pid <= 1 {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// MatchParentDirOwnership ensures files written by root kotctl inside a user-owned
+// data directory retain the user's uid/gid so later unprivileged launches can still read/write them.
+func MatchParentDirOwnership(path string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	dirInfo, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	st, ok := dirInfo.Sys().(*syscall.Stat_t)
+	if !ok || st == nil || st.Uid == 0 {
+		return
+	}
+	_ = os.Lchown(path, int(st.Uid), int(st.Gid))
+}
+
 // WatchParentProcessExit triggers onExit when the parent macOS GUI app exits
 // (macOS has no Linux PR_SET_PDEATHSIG, so polling kill(pid, 0) prevents orphan daemons).
 func WatchParentProcessExit(ctx context.Context, appPID int, onExit func()) {
@@ -217,7 +279,7 @@ func WatchParentProcessExit(ctx context.Context, appPID int, onExit func()) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := syscall.Kill(appPID, 0); err != nil && err == syscall.ESRCH {
+				if err := syscall.Kill(appPID, 0); errors.Is(err, syscall.ESRCH) {
 					onExit()
 					return
 				}
