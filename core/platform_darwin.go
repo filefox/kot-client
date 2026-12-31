@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -160,6 +162,45 @@ func CleanupLocalSystemProxy(expectedAddr string) {
 
 func RequestWindowsElevation(_ []string) (bool, bool, error) {
 	return false, false, nil
+}
+
+func appleScriptQuote(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
+}
+
+// RequestDesktopElevation prompts macOS native TouchID / Administrator password
+// via osascript and relaunches kotctl as root in the background while preserving
+// the original user's -data-dir and -app-pid.
+func RequestDesktopElevation(args []string) (launched bool, declined bool, err error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return false, false, err
+	}
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
+	var parts []string
+	parts = append(parts, shellQuote(exe))
+	for _, a := range args {
+		parts = append(parts, shellQuote(a))
+	}
+	shCmd := "nohup " + strings.Join(parts, " ") + " >/dev/null 2>&1 </dev/null &"
+	script := fmt.Sprintf("do shell script %s with administrator privileges", appleScriptQuote(shCmd))
+	out, runErr := exec.Command("/usr/bin/osascript", "-e", script).CombinedOutput()
+	if runErr != nil {
+		msg := strings.TrimSpace(string(out))
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "user canceled") || strings.Contains(low, "-128") {
+			return false, true, errors.New("已取消 macOS 管理员授权")
+		}
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return false, false, errors.New("macOS 管理员授权失败: " + msg)
+	}
+	return true, false, nil
 }
 
 // WatchParentProcessExit triggers onExit when the parent macOS GUI app exits

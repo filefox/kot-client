@@ -302,8 +302,9 @@
     $("pill-platform").textContent = env.os;
     $("pill-core-ver").className = `pill ${core.found ? (core.update_recommended ? "warn" : "ok") : "err"}`;
     $("pill-core-ver").textContent = core.found ? (core.version_tag || "就绪") : "缺核心";
-    $("pill-priv").className = `pill ${env.is_admin || env.root_available ? "ok" : ""}`;
-    $("pill-priv").textContent = env.is_admin ? "Admin/Root" : (env.root_available ? "Root 可用" : "免特权");
+    const isAndroidRoot = env.os === "android" && env.root_available;
+    $("pill-priv").className = `pill ${env.is_admin || isAndroidRoot ? "ok" : ""}`;
+    $("pill-priv").textContent = env.is_admin ? "Admin/Root" : (isAndroidRoot ? "Root 可用" : (env.os === "darwin" || env.os === "windows" || env.os === "linux" ? "普通权限" : "免特权"));
     $("pill-tun").className = `pill ${tun_active ? "ok" : ""}`;
     $("pill-tun").textContent = tun_active ? "TUN 活跃" : "TUN 待机";
     $("pill-cf").className = `pill ${cs.cf_enabled ? "ok" : ""}`;
@@ -312,7 +313,22 @@
     const banners = [];
     if (!core.found) banners.push(`<div class="banner warn">未检测到 <code>kot</code> 核心（推荐 ${esc(core.recommended_version)}），请检查路径。</div>`);
     else if (core.is_legacy_core || core.update_recommended) banners.push(`<div class="banner warn">当前核心为旧版 ${esc(core.version_tag || "legacy")}，建议升级至 <strong>kot ${esc(core.recommended_version)}</strong>。</div>`);
-    if (env.os === "windows" && !env.is_admin && cs.transport === "faketcp") banners.push(`<div class="banner warn">Windows Fake-TCP 需要管理员权限与 WinDivert/Npcap，切换「自动 T1→T3」可免特权回退。</div>`);
+    if (env.os === "darwin" && !env.is_admin) {
+      banners.push(`<div class="banner info">
+        <span>当前为 macOS 普通权限（使用 Tier-2 UDP / Tier-3 XHTTP + 系统代理）；授权管理员后可解锁 <strong>Tier-1 Fake-TCP (/dev/bpf)</strong> 与 <strong>utun TUN</strong>。</span>
+        <span class="banner-actions">
+          <button class="btn btn-primary btn-sm" data-elevate-btn="1">🛡️ 授权管理员权限</button>
+        </span>
+      </div>`);
+    }
+    if (env.os === "windows" && !env.is_admin) {
+      banners.push(`<div class="banner warn">
+        <span>当前为 Windows 普通权限（自动使用 Tier-2 UDP / Tier-3 XHTTP）；授权管理员后可解锁 <strong>Tier-1 Fake-TCP</strong> 与 <strong>Wintun TUN</strong>。</span>
+        <span class="banner-actions">
+          <button class="btn btn-primary btn-sm" data-elevate-btn="1">🛡️ 申请管理员权限</button>
+        </span>
+      </div>`);
+    }
     if (env.os === "android" && !env.root_available && cs.transport === "faketcp") banners.push(`<div class="banner info">当前设备无 Root，建议切换「自动 T1→T3」或「T2 UDP-H3」。</div>`);
 
     // Update notification / auto-update banner
@@ -364,6 +380,25 @@
       $("banners").querySelectorAll("[data-upd-ignore]").forEach((b) => b.onclick = () => ignoreUpdate(b.dataset.updIgnore));
       $("banners").querySelectorAll("[data-upd-open]").forEach((b) => b.onclick = () => openExternal(b.dataset.updOpen));
       $("banners").querySelectorAll("[data-upd-cancel-auto]").forEach((b) => b.onclick = () => cancelAutoApply(b.dataset.updCancelAuto));
+      $("banners").querySelectorAll("[data-elevate-btn]").forEach((b) => b.onclick = async () => {
+        b.disabled = true;
+        b.textContent = "等待授权...";
+        try {
+          const r = await api("/api/control/elevate", { method: "POST" });
+          if (r?.already_privileged) {
+            toast("已拥有管理员权限");
+            refreshStatus();
+            return;
+          }
+          toast("授权成功，正在切换为特权守护进程...");
+          setTimeout(() => { refreshStatus(); loadConfig(); }, 1800);
+          setTimeout(() => { refreshStatus(); }, 3500);
+        } catch (e) {
+          toast(e.message, "err");
+          b.disabled = false;
+          b.textContent = "🛡️ 授权管理员权限";
+        }
+      });
     }
 
     // Telemetry lookup

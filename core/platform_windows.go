@@ -110,6 +110,10 @@ func RequestWindowsElevation(args []string) (launched bool, declined bool, err e
 	return false, false, callErr
 }
 
+func RequestDesktopElevation(args []string) (bool, bool, error) {
+	return RequestWindowsElevation(args)
+}
+
 // WatchParentProcessExit monitors the desktop GUI parent PID (passed via -app-pid)
 // so an elevated kotctl.exe shuts down gracefully when the unelevated GUI exits.
 func WatchParentProcessExit(ctx context.Context, pid int, onExit func()) {

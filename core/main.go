@@ -74,9 +74,9 @@ func main() {
 
 	ds, _ := LoadAppSettings(*dataDir)
 	setAndroidDNSServers(ds.AndroidDNS)
-	// On Windows, UAC privilege is decided per launch; never let an old unprivileged
-	// raw-probe cache block a newly elevated session.
-	if runtime.GOOS == "windows" && IsPrivileged() && ds.RawPrivChecked && !ds.RawPrivAvailable {
+	// On Windows and macOS, admin/root privilege is decided per launch; never let an
+	// old unprivileged raw-probe cache block a newly elevated session.
+	if (runtime.GOOS == "windows" || runtime.GOOS == "darwin") && IsPrivileged() && ds.RawPrivChecked && !ds.RawPrivAvailable {
 		ds.RawPrivChecked = false
 		ds.RawPrivAvailable = false
 		ds.RawPrivReason = ""
@@ -136,6 +136,33 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	WatchParentProcessExit(ctx, *appPID, stop)
+
+	srv.SetElevateHandler(func(startCore bool) (bool, bool, error) {
+		relaunchArgs := []string{
+			"-data-dir", *dataDir,
+			"-listen", *listen,
+			"-no-elevate",
+		}
+		if strings.TrimSpace(*kotBin) != "" {
+			relaunchArgs = append(relaunchArgs, "-kot-bin", strings.TrimSpace(*kotBin))
+		}
+		if strings.TrimSpace(*appBin) != "" {
+			relaunchArgs = append(relaunchArgs, "-app-bin", strings.TrimSpace(*appBin))
+		}
+		if *appPID > 0 {
+			relaunchArgs = append(relaunchArgs, "-app-pid", fmt.Sprintf("%d", *appPID))
+		}
+		if strings.TrimSpace(*appVer) != "" {
+			relaunchArgs = append(relaunchArgs, "-app-version", strings.TrimSpace(*appVer))
+		}
+		if strings.TrimSpace(*token) != "" {
+			relaunchArgs = append(relaunchArgs, "-token", strings.TrimSpace(*token))
+		}
+		if startCore {
+			relaunchArgs = append(relaunchArgs, "-auto-start")
+		}
+		return RequestDesktopElevation(relaunchArgs)
+	}, stop)
 
 	if err := srv.Start(ctx); err != nil {
 		log.Fatalf("start control API on %s failed: %v", *listen, err)

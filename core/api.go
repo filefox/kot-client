@@ -41,6 +41,8 @@ type ControlServer struct {
 	sup       *Supervisor
 	tunBridge *TunBridge
 	updater   *Updater
+	elevateFn func(startCore bool) (bool, bool, error)
+	stopFn    func()
 
 	mu        sync.RWMutex
 	settings  AppSettings
@@ -112,6 +114,11 @@ func (s *ControlServer) SetUpdater(u *Updater) {
 	}
 }
 
+func (s *ControlServer) SetElevateHandler(fn func(startCore bool) (bool, bool, error), stopFn func()) {
+	s.elevateFn = fn
+	s.stopFn = stopFn
+}
+
 func (s *ControlServer) SaveSettingsDirect(ds AppSettings) error {
 	ds.Normalize(s.dataDir)
 	if err := SaveAppSettings(s.dataDir, ds); err != nil {
@@ -142,7 +149,7 @@ func (s *ControlServer) Start(ctx context.Context) error {
 	)
 	attempts := 1
 	if !strings.HasSuffix(s.listen, ":0") {
-		attempts = 30
+		attempts = 60
 	}
 	for i := 0; i < attempts; i++ {
 		ln, err = net.Listen("tcp", s.listen)
@@ -196,6 +203,7 @@ func (s *ControlServer) routes() http.Handler {
 	mux.HandleFunc("/api/control/transport", s.handleTransport)
 	mux.HandleFunc("/api/control/active-node", s.handleActiveNode)
 	mux.HandleFunc("/api/control/wait-ready", s.handleWaitReady)
+	mux.HandleFunc("/api/control/elevate", s.handleElevate)
 	mux.HandleFunc("/api/tun/detach", s.handleTunDetach)
 
 	mux.HandleFunc("/api/settings", s.handleSettings)
@@ -707,6 +715,43 @@ func (s *ControlServer) handleTunDetach(w http.ResponseWriter, r *http.Request) 
 		s.tunBridge.Detach()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *ControlServer) handleElevate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if IsPrivileged() {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "already_privileged": true})
+		return
+	}
+	if s.elevateFn == nil {
+		writeErr(w, http.StatusBadRequest, "当前运行环境不支持一键提权")
+		return
+	}
+	wasRunning := s.sup != nil && s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning
+	launched, declined, err := s.elevateFn(wasRunning)
+	if !launched {
+		status := http.StatusInternalServerError
+		if declined {
+			status = http.StatusBadRequest
+		}
+		msg := "管理员授权失败"
+		if err != nil {
+			msg = err.Error()
+		}
+		writeErr(w, status, msg)
+		return
+	}
+	s.logs.Add("kotctl", "已获取管理员授权，正在平滑移交至特权守护进程...")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "elevating": true})
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		if s.stopFn != nil {
+			s.stopFn()
+		}
+	}()
 }
 
 func normalizeLoopbackAddr(addr string) string {

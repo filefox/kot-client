@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,6 +98,10 @@ func CleanupLocalSystemProxy(_ string) {}
 
 func RequestWindowsElevation(_ []string) (bool, bool, error) {
 	return false, false, nil
+}
+
+func RequestDesktopElevation(_ []string) (bool, bool, error) {
+	return false, false, errors.New("当前系统请使用 sudo 启动以获取 root 权限")
 }
 
 func WatchParentProcessExit(ctx context.Context, appPID int, onExit func()) {
