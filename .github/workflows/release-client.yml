@@ -95,6 +95,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: proxy/go.mod
+          cache-dependency-path: proxy/go.sum
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -183,7 +184,7 @@ jobs:
             rust_target: aarch64-apple-darwin
           - arch: amd64
             rust_target: x86_64-apple-darwin
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout kot-client
         uses: actions/checkout@v4
@@ -202,6 +203,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: proxy/go.mod
+          cache-dependency-path: proxy/go.sum
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -295,6 +297,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: proxy/go.mod
+          cache-dependency-path: proxy/go.sum
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -406,6 +409,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: proxy/go.mod
+          cache-dependency-path: proxy/go.sum
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

@@ -57,7 +57,15 @@ ensure_wintun_amd64() {
       exit 1
     fi
   fi
-  unzip -p "$cache_zip" wintun/bin/amd64/wintun.dll > "$dst"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -p "$cache_zip" wintun/bin/amd64/wintun.dll > "$dst"
+  elif command -v 7z >/dev/null 2>&1; then
+    7z e -so "$cache_zip" wintun/bin/amd64/wintun.dll > "$dst"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("wintun/bin/amd64/wintun.dll"))' "$cache_zip" > "$dst"
+  else
+    tar -xOf "$cache_zip" wintun/bin/amd64/wintun.dll > "$dst"
+  fi
   if [ "$(sha256_file "$dst")" != "$WINTUN_AMD64_SHA256" ]; then
     echo "ERROR: extracted wintun.dll SHA-256 mismatch" >&2
     rm -f "$dst"
