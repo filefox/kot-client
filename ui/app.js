@@ -3,12 +3,24 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmtBytes = (n) => {
     n = Number(n || 0);
-    if (n < 1024) return `${n} B`;
-    if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
-    if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(2)} MB`;
-    return `${(n / 1024 ** 3).toFixed(2)} GB`;
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let idx = 0;
+    let val = n;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    const decimals = idx === 0 ? 0 : idx === 1 ? 1 : 2;
+    const rounded = Number(val.toFixed(decimals));
+    if (rounded >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+      return `${val.toFixed(idx === 1 ? 1 : 2)} ${units[idx]}`;
+    }
+    return `${rounded.toFixed(decimals)} ${units[idx]}`;
   };
-  const fmtSpeed = (bps) => `${fmtBytes(Math.max(0, bps || 0))}/s`;
+  const fmtSpeed = (bps) => `${fmtBytes(Math.max(0, Number(bps) || 0))}/s`;
   const intOrZero = (val) => {
     const n = parseInt(String(val ?? "").trim(), 10);
     return Number.isFinite(n) && n > 0 ? n : 0;
