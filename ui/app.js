@@ -172,11 +172,12 @@
   $("btn-dash-import-uri").onclick = () => $("uri-modal").classList.remove("hidden");
 
   // Settings Subtabs
+  function switchSettingsSubtab(subtab) {
+    document.querySelectorAll("#settings-subtabs .subtab").forEach((x) => x.classList.toggle("active", x.dataset.subtab === subtab));
+    document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${subtab}`));
+  }
   document.querySelectorAll("#settings-subtabs .subtab").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#settings-subtabs .subtab").forEach((x) => x.classList.toggle("active", x === btn));
-      document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${btn.dataset.subtab}`));
-    };
+    btn.onclick = () => switchSettingsSubtab(btn.dataset.subtab);
   });
 
   // Copy helpers
@@ -839,7 +840,7 @@
     });
   }
 
-  // Structured Rules Table
+  // Structured Rules Table (Desktop table + Mobile touch cards)
   function renderRulesTable() {
     refreshPolicyDropdowns();
     const rules = (kotCfg?.routing?.rules || []).slice();
@@ -847,11 +848,14 @@
     $("rt-total-badge").textContent = String(rules.length);
     const filtered = rules.map((raw, i) => ({ raw, i })).filter(({ raw }) => !kw || raw.toLowerCase().includes(kw));
     const tb = $("rules-table-body");
+    const ml = $("rules-mobile-list");
     if (!filtered.length) {
       tb.innerHTML = `<tr><td colspan="4" class="empty-cell">暂无规则</td></tr>`;
+      if (ml) ml.innerHTML = `<div class="empty-state"><p>暂无规则</p></div>`;
       return;
     }
-    tb.innerHTML = filtered.slice(0, 200).map(({ raw, i }) => {
+    const slice = filtered.slice(0, 200);
+    tb.innerHTML = slice.map(({ raw, i }) => {
       const parts = raw.split(",").map((s) => s.trim());
       const typ = parts[0] || "-";
       const val = typ.toUpperCase() === "MATCH" ? "*" : (parts[1] || "-");
@@ -864,7 +868,24 @@
         <td style="text-align:right"><button class="btn btn-ghost btn-sm" data-del-rule="${i}">删除</button></td>
       </tr>`;
     }).join("");
-    tb.querySelectorAll("[data-del-rule]").forEach((b) => b.onclick = async () => {
+    if (ml) {
+      ml.innerHTML = slice.map(({ raw, i }) => {
+        const parts = raw.split(",").map((s) => s.trim());
+        const typ = parts[0] || "-";
+        const val = typ.toUpperCase() === "MATCH" ? "*" : (parts[1] || "-");
+        const act = typ.toUpperCase() === "MATCH" ? (parts[1] || "-") : (parts[2] || "-");
+        const actCls = policyClass(act);
+        return `<div class="rule-m-card">
+          <div class="rule-m-top">
+            <span class="badge-mini mono">${esc(typ)}</span>
+            <span class="pill ${actCls} mono" title="${esc(act)}">${esc(formatPolicyLabel(act))}</span>
+            <button class="btn btn-ghost btn-sm" data-del-rule="${i}">删除</button>
+          </div>
+          <div class="rule-m-val mono">${esc(val)}</div>
+        </div>`;
+      }).join("");
+    }
+    const bindDel = (root) => root && root.querySelectorAll("[data-del-rule]").forEach((b) => b.onclick = async () => {
       kotCfg.routing.rules.splice(Number(b.dataset.delRule), 1);
       $("rt-rules").value = kotCfg.routing.rules.join("\n");
       renderRulesTable();
@@ -873,6 +894,8 @@
         toast("规则已删除"); refreshStatus();
       } catch (err) { toast(err.message, "err"); }
     });
+    bindDel(tb);
+    bindDel(ml);
   }
   $("rule-search").oninput = renderRulesTable;
   $("btn-toggle-rule-raw").onclick = () => {
@@ -1040,16 +1063,19 @@
 
   function renderRuleSubs() {
     const tb = $("rule-subs-body");
+    const ml = $("rule-subs-mobile");
     if (!tb) return;
     refreshPolicyDropdowns();
     if (!ruleSubs.length) {
       tb.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无分流规则库，点击「恢复默认规则库」一键加载 AI / 流媒体 / 大陆全量分流库</td></tr>`;
+      if (ml) ml.innerHTML = `<div class="empty-state"><p>暂无分流规则库，点击「恢复默认规则库」一键加载</p></div>`;
       return;
     }
     const items = ruleSubs.map((sub, i) => ({ sub, i, cat: inferSubCategory(sub) }))
       .filter(({ cat }) => ruleSubCatFilter === "all" || cat === ruleSubCatFilter);
     if (!items.length) {
       tb.innerHTML = `<tr><td colspan="5" class="empty-cell">该分类下暂无规则集</td></tr>`;
+      if (ml) ml.innerHTML = `<div class="empty-state"><p>该分类下暂无规则集</p></div>`;
       return;
     }
     tb.innerHTML = items.map(({ sub, i }) => {
@@ -1083,34 +1109,75 @@
         </td>
       </tr>`;
     }).join("");
-    tb.querySelectorAll("[data-rs-toggle]").forEach((el) => el.onchange = async () => {
-      ruleSubs[Number(el.dataset.rsToggle)].enabled = el.checked;
-      await saveRuleSubs();
-    });
-    tb.querySelectorAll("[data-rs-act]").forEach((el) => el.onchange = async () => {
-      const idx = Number(el.dataset.rsAct);
-      ruleSubs[idx].action = el.value;
-      await saveRuleSubs(false, `${ruleSubs[idx].name || ruleSubs[idx].tag} → ${formatPolicyLabel(el.value)}`);
-    });
-    tb.querySelectorAll("[data-rs-up]").forEach((el) => el.onclick = async () => {
-      const idx = Number(el.dataset.rsUp);
-      if (idx <= 0) return;
-      [ruleSubs[idx - 1], ruleSubs[idx]] = [ruleSubs[idx], ruleSubs[idx - 1]];
-      await saveRuleSubs(false, "已调整规则优先级");
-    });
-    tb.querySelectorAll("[data-rs-down]").forEach((el) => el.onclick = async () => {
-      const idx = Number(el.dataset.rsDown);
-      if (idx >= ruleSubs.length - 1) return;
-      [ruleSubs[idx + 1], ruleSubs[idx]] = [ruleSubs[idx], ruleSubs[idx + 1]];
-      await saveRuleSubs(false, "已调整规则优先级");
-    });
-    tb.querySelectorAll("[data-rs-del]").forEach((el) => el.onclick = async () => {
-      const idx = Number(el.dataset.rsDel);
-      if (!confirm(`确定删除规则集订阅 ${ruleSubs[idx]?.tag}？`)) return;
-      ruleSubs.splice(idx, 1);
-      await saveRuleSubs();
-    });
-    tb.querySelectorAll("[data-rs-upd]").forEach((el) => el.onclick = () => updateRuleSubs(el.dataset.rsUpd));
+
+    if (ml) {
+      ml.innerHTML = items.map(({ sub, i }) => {
+        const act = normalizePolicyValue(sub.action || "PROXY");
+        const actCls = policyClass(act);
+        const isSeed = sub.last_updated === "内置精简库";
+        const statusPill = sub.last_error
+          ? `<span class="pill err">失败</span>`
+          : sub.entry_count
+            ? `<span class="pill ${isSeed ? "" : "ok"} mono">${sub.entry_count.toLocaleString()} 条</span>`
+            : `<span class="pill">未拉取</span>`;
+        const iconPrefix = sub.icon ? `<span class="rs-icon">${esc(sub.icon)}</span>` : "";
+        return `<div class="rs-card ${sub.enabled ? "" : "disabled"}">
+          <div class="rs-card-top">
+            <input type="checkbox" data-rs-toggle="${i}" ${sub.enabled ? "checked" : ""}>
+            <div class="rs-card-title">${iconPrefix}${esc(sub.name || sub.tag)}</div>
+            ${statusPill}
+          </div>
+          <div class="rs-card-meta">
+            <span class="badge-mini mono">${esc(sub.tag)}</span>
+            ${sub.last_updated ? `<span class="mono">${esc(sub.last_updated)}</span>` : ""}
+          </div>
+          ${sub.last_error ? `<div class="sub-err">${esc(sub.last_error)}</div>` : ""}
+          <div class="rs-card-policy">
+            <select class="policy-select policy-${actCls}" data-rs-act="${i}">${buildPolicyOptionsHtml(act)}</select>
+          </div>
+          <div class="rs-card-actions">
+            <button class="btn btn-ghost btn-sm btn-move" data-rs-up="${i}" title="上移" ${i === 0 ? "disabled" : ""}>↑</button>
+            <button class="btn btn-ghost btn-sm btn-move" data-rs-down="${i}" title="下移" ${i === ruleSubs.length - 1 ? "disabled" : ""}>↓</button>
+            <button class="btn btn-secondary btn-sm" data-rs-upd="${esc(sub.tag)}" ${ruleSubsBusy ? "disabled" : ""}>更新</button>
+            <button class="btn btn-ghost btn-sm" data-rs-del="${i}" ${ruleSubsBusy ? "disabled" : ""}>删除</button>
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    const bindRuleSubEvents = (root) => {
+      if (!root) return;
+      root.querySelectorAll("[data-rs-toggle]").forEach((el) => el.onchange = async () => {
+        ruleSubs[Number(el.dataset.rsToggle)].enabled = el.checked;
+        await saveRuleSubs();
+      });
+      root.querySelectorAll("[data-rs-act]").forEach((el) => el.onchange = async () => {
+        const idx = Number(el.dataset.rsAct);
+        ruleSubs[idx].action = el.value;
+        await saveRuleSubs(false, `${ruleSubs[idx].name || ruleSubs[idx].tag} → ${formatPolicyLabel(el.value)}`);
+      });
+      root.querySelectorAll("[data-rs-up]").forEach((el) => el.onclick = async () => {
+        const idx = Number(el.dataset.rsUp);
+        if (idx <= 0) return;
+        [ruleSubs[idx - 1], ruleSubs[idx]] = [ruleSubs[idx], ruleSubs[idx - 1]];
+        await saveRuleSubs(false, "已调整规则优先级");
+      });
+      root.querySelectorAll("[data-rs-down]").forEach((el) => el.onclick = async () => {
+        const idx = Number(el.dataset.rsDown);
+        if (idx >= ruleSubs.length - 1) return;
+        [ruleSubs[idx + 1], ruleSubs[idx]] = [ruleSubs[idx], ruleSubs[idx + 1]];
+        await saveRuleSubs(false, "已调整规则优先级");
+      });
+      root.querySelectorAll("[data-rs-del]").forEach((el) => el.onclick = async () => {
+        const idx = Number(el.dataset.rsDel);
+        if (!confirm(`确定删除规则集订阅 ${ruleSubs[idx]?.tag}？`)) return;
+        ruleSubs.splice(idx, 1);
+        await saveRuleSubs();
+      });
+      root.querySelectorAll("[data-rs-upd]").forEach((el) => el.onclick = () => updateRuleSubs(el.dataset.rsUpd));
+    };
+    bindRuleSubEvents(tb);
+    bindRuleSubEvents(ml);
   }
 
   async function saveRuleSubs(resetDefault = false, customToast = "") {
@@ -1146,9 +1213,15 @@
     if (ruleSubsBusy) return;
     ruleSubsBusy = true;
     const btn = category === "geoip" ? $("btn-rs-update-geoip") : $("btn-rs-update-all");
+    const mBtn = $("btn-rt-m-update");
     const oldText = btn ? btn.textContent : "";
+    const oldMText = mBtn ? mBtn.textContent : "";
     if ($("btn-rs-update-all")) $("btn-rs-update-all").disabled = true;
     if ($("btn-rs-update-geoip")) $("btn-rs-update-geoip").disabled = true;
+    if (mBtn) {
+      mBtn.disabled = true;
+      if (!category && !tag) mBtn.textContent = "更新中...";
+    }
     if (btn) {
       btn.textContent = tag ? `正在更新 ${tag}...` : (category === "geoip" ? "正在更新 GeoIP..." : "正在从 GitHub 拉取全量规则...");
     }
@@ -1169,6 +1242,10 @@
       ruleSubsBusy = false;
       if ($("btn-rs-update-all")) $("btn-rs-update-all").disabled = false;
       if ($("btn-rs-update-geoip")) $("btn-rs-update-geoip").disabled = false;
+      if (mBtn) {
+        mBtn.disabled = false;
+        mBtn.textContent = oldMText;
+      }
       if (btn) btn.textContent = oldText;
       renderRuleSubs();
     }
@@ -1178,11 +1255,25 @@
   $("btn-rs-reset").onclick = () => {
     if (confirm("恢复为默认全量分流规则库（含 AI / 流媒体 / GeoIP / 常用服务 / 大陆直连）？")) saveRuleSubs(true);
   };
-  $("btn-rs-add-gh").onclick = () => {
-    refreshPolicyDropdowns();
-    $("clash-modal").classList.remove("hidden");
-    $("clash-url").focus();
+  if ($("btn-rs-add-gh")) {
+    $("btn-rs-add-gh").onclick = () => {
+      refreshPolicyDropdowns();
+      $("clash-modal").classList.remove("hidden");
+      $("clash-url").focus();
+    };
+  }
+  const openRoutingSettings = () => {
+    switchTab("settings");
+    switchSettingsSubtab("routing-opts");
   };
+  if ($("btn-rt-open-settings")) $("btn-rt-open-settings").onclick = openRoutingSettings;
+  if ($("btn-rt-open-settings-desk")) $("btn-rt-open-settings-desk").onclick = openRoutingSettings;
+  if ($("btn-rt-m-import")) {
+    $("btn-rt-m-import").onclick = () => $("btn-open-clash-import")?.click();
+  }
+  if ($("btn-rt-m-update")) {
+    $("btn-rt-m-update").onclick = () => updateRuleSubs("", "");
+  }
 
   // Save Routing
   $("btn-save-routing").onclick = async () => {
@@ -1209,7 +1300,10 @@
 
   // Clash Rules Importer (supports GitHub URL, jsDelivr fallback, local file, pasted YAML)
   const closeClash = () => $("clash-modal").classList.add("hidden");
-  $("btn-open-clash-import").onclick = () => $("clash-modal").classList.remove("hidden");
+  $("btn-open-clash-import").onclick = () => {
+    refreshPolicyDropdowns();
+    $("clash-modal").classList.remove("hidden");
+  };
   $("clash-close").onclick = closeClash;
   $("clash-cancel").onclick = closeClash;
   $("clash-preset-bar").querySelectorAll("[data-gh-url]").forEach((btn) => btn.onclick = () => {

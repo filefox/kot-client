@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="google" content="notranslate">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" id="meta-theme-color" content="#090d16">
   <title>kot</title>
   <link rel="icon" href="favicon.ico" sizes="any">
@@ -244,84 +244,25 @@
 
       <!-- TAB: ROUTING -->
       <section class="tab-panel" id="tab-routing">
-        <div class="card">
-          <div class="card-head">
-            <h3>分流策略与均衡引擎</h3>
-            <div class="head-actions">
-              <button class="btn btn-secondary btn-sm" id="btn-open-clash-import">导入 Clash 规则</button>
-              <button class="btn btn-ghost btn-sm" id="btn-preset-cn">绕过大陆预设</button>
-              <button class="btn btn-primary btn-sm" id="btn-save-routing">保存并热重载</button>
-            </div>
-          </div>
-          <div class="form-grid cols-4">
-            <label class="field">
-              <span>分流模式</span>
-              <select id="rt-mode">
-                <option value="rule">规则分流 (rule)</option>
-                <option value="global">全局代理 (global)</option>
-                <option value="direct">全部直连 (direct)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>负载均衡</span>
-              <select id="rt-balancer">
-                <option value="auto">auto（信道感知）</option>
-                <option value="fallback">fallback（主备）</option>
-                <option value="round-robin">round-robin（轮询）</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>DNS 监听</span>
-              <input type="text" id="dns-listen" class="mono" placeholder="127.0.0.1:1053">
-            </label>
-            <div class="field switches-inline">
-              <label class="toggle-inline"><input type="checkbox" id="rt-sniff"><span>嗅探 SNI/Host</span></label>
-              <label class="toggle-inline"><input type="checkbox" id="rt-builtin"><span>内置局域网规则</span></label>
-              <label class="toggle-inline"><input type="checkbox" id="dns-fakeip"><span>FakeIP 秒开/防污染</span></label>
-            </div>
-          </div>
-          <div class="form-grid cols-3" style="margin-top:12px">
-            <label class="field">
-              <span>直连域名后缀 (direct_domains)</span>
-              <input type="text" id="rt-direct-domains" class="mono" placeholder="cn, localhost">
-            </label>
-            <label class="field">
-              <span>代理域名后缀 (proxy_domains)</span>
-              <input type="text" id="rt-proxy-domains" class="mono" placeholder="openai.com, github.com">
-            </label>
-            <label class="field">
-              <span>拦截域名后缀 (block_domains)</span>
-              <input type="text" id="rt-block-domains" class="mono" placeholder="ad.example.com">
-            </label>
-          </div>
+        <div class="rt-mobile-bar" id="rt-mobile-bar">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-rt-open-settings">⚙️ 分流设置</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-rt-m-import">📥 导入规则</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-rt-m-update">🔄 更新全部</button>
         </div>
 
-        <div class="card">
+        <div class="card rs-subs-card">
           <div class="card-head">
             <div>
               <h3>分类分流策略 · GeoIP &amp; 开源规则库 <span class="nav-badge mono" id="rs-active-badge">0</span></h3>
-              <p class="card-desc">参考 Clash Verge，默认集成 <b>MetaCubeX (AI / GeoIP) · blackmatrix7 (流媒体/服务) · Loyalsoldier (大陆/广告)</b> 全量库，支持按分类选节点/分组、原生 `.srs`、GeoIP 独立更新及定时自动更新</p>
+              <p class="card-desc">参考 Clash Verge，默认集成 <b>MetaCubeX (AI / GeoIP) · blackmatrix7 (流媒体/服务) · Loyalsoldier (大陆/广告)</b> 全量库，支持按分类选节点/分组与原生 `.srs`</p>
             </div>
             <div class="head-actions">
+              <button class="btn btn-ghost btn-sm desktop-only" id="btn-rt-open-settings-desk">⚙️ 分流与 DNS 设置</button>
               <button class="btn btn-ghost btn-sm" id="btn-rs-reset">恢复默认规则库</button>
               <button class="btn btn-secondary btn-sm" id="btn-rs-update-geoip">🌍 更新 GeoIP</button>
-              <button class="btn btn-secondary btn-sm" id="btn-rs-add-gh">添加规则集</button>
-              <button class="btn btn-primary btn-sm" id="btn-rs-update-all">一键拉取 / 更新全部</button>
+              <button class="btn btn-secondary btn-sm desktop-only" id="btn-open-clash-import">导入 Clash 规则</button>
+              <button class="btn btn-primary btn-sm desktop-only" id="btn-rs-update-all">一键拉取 / 更新全部</button>
             </div>
-          </div>
-          <div class="rs-auto-bar">
-            <label class="toggle-inline">
-              <input type="checkbox" id="rs-auto-update" checked>
-              <span>定时自动更新规则 &amp; GeoIP</span>
-            </label>
-            <select id="rs-auto-interval" class="policy-select compact-select" title="自动更新周期">
-              <option value="6">每 6 小时</option>
-              <option value="12">每 12 小时</option>
-              <option value="24" selected>每 24 小时（推荐）</option>
-              <option value="72">每 3 天</option>
-              <option value="168">每 7 天</option>
-            </select>
-            <span class="muted mono rs-auto-meta" id="rs-auto-meta">GeoIP: - · 下次自动更新: -</span>
           </div>
           <div class="chip-bar rs-filter-bar" id="rs-cat-filter">
             <button type="button" class="chip active" data-rs-cat="all">全部</button>
@@ -332,11 +273,14 @@
             <button type="button" class="chip" data-rs-cat="base">🌐 基础分流</button>
             <button type="button" class="chip" data-rs-cat="custom">⭐ 自定义</button>
           </div>
-          <div class="table-wrap">
+          <div class="table-wrap rs-table-desktop">
             <table class="table">
               <thead><tr><th>启用</th><th>分流分类 / 规则集</th><th>出站策略（节点 / 分组）</th><th>规则状态</th><th style="text-align:right">操作</th></tr></thead>
               <tbody id="rule-subs-body"><tr><td colspan="5" class="empty-cell">加载中...</td></tr></tbody>
             </table>
+          </div>
+          <div id="rule-subs-mobile" class="rs-mobile-list">
+            <div class="empty-state"><p>加载中...</p></div>
           </div>
         </div>
 
@@ -373,18 +317,16 @@
             <textarea id="rt-rules" class="code-editor small" placeholder="DOMAIN-SUFFIX,example.com,PROXY"></textarea>
           </div>
 
-          <div class="table-wrap" id="rt-table-wrap" style="margin-top:10px">
-            <table class="table">
-              <thead><tr><th>类型</th><th>匹配内容</th><th>动作</th><th style="text-align:right">操作</th></tr></thead>
-              <tbody id="rules-table-body"><tr><td colspan="4" class="empty-cell">暂无自定义规则，点击「导入 Clash 规则」或上方快速添加</td></tr></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head"><h3>均衡器实时评分</h3></div>
-          <div id="balancer-scores" class="scores-grid">
-            <span class="muted">启动核心后显示各节点健康度、SRTT、丢包与综合评分</span>
+          <div id="rt-table-wrap" style="margin-top:10px">
+            <div class="table-wrap rules-table-desktop">
+              <table class="table">
+                <thead><tr><th>类型</th><th>匹配内容</th><th>动作</th><th style="text-align:right">操作</th></tr></thead>
+                <tbody id="rules-table-body"><tr><td colspan="4" class="empty-cell">暂无自定义规则，点击「导入 Clash 规则」或上方快速添加</td></tr></tbody>
+              </table>
+            </div>
+            <div id="rules-mobile-list" class="rules-mobile-list">
+              <div class="empty-state"><p>暂无自定义规则</p></div>
+            </div>
           </div>
         </div>
       </section>
@@ -393,9 +335,91 @@
       <section class="tab-panel" id="tab-settings">
         <div class="subtab-bar" id="settings-subtabs">
           <button class="subtab active" data-subtab="general">常规与平台</button>
+          <button class="subtab" data-subtab="routing-opts">分流与 DNS</button>
           <button class="subtab" data-subtab="transport">传输与 KCP</button>
           <button class="subtab" data-subtab="cloudflare">Cloudflare 泛域名</button>
           <button class="subtab" data-subtab="yaml">原始 YAML</button>
+        </div>
+
+        <!-- Subtab: Routing & DNS -->
+        <div class="subtab-panel" id="subtab-routing-opts">
+          <div class="card">
+            <div class="card-head">
+              <h3>分流策略与均衡引擎</h3>
+              <div class="head-actions">
+                <button class="btn btn-ghost btn-sm" id="btn-preset-cn">绕过大陆预设</button>
+                <button class="btn btn-primary btn-sm" id="btn-save-routing">保存并热重载</button>
+              </div>
+            </div>
+            <div class="form-grid cols-4">
+              <label class="field">
+                <span>分流模式</span>
+                <select id="rt-mode">
+                  <option value="rule">规则分流 (rule)</option>
+                  <option value="global">全局代理 (global)</option>
+                  <option value="direct">全部直连 (direct)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>负载均衡</span>
+                <select id="rt-balancer">
+                  <option value="auto">auto（信道感知）</option>
+                  <option value="fallback">fallback（主备）</option>
+                  <option value="round-robin">round-robin（轮询）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>DNS 监听</span>
+                <input type="text" id="dns-listen" class="mono" placeholder="127.0.0.1:1053">
+              </label>
+              <div class="field switches-inline">
+                <label class="toggle-inline"><input type="checkbox" id="rt-sniff"><span>嗅探 SNI/Host</span></label>
+                <label class="toggle-inline"><input type="checkbox" id="rt-builtin"><span>内置局域网规则</span></label>
+                <label class="toggle-inline"><input type="checkbox" id="dns-fakeip"><span>FakeIP 秒开/防污染</span></label>
+              </div>
+            </div>
+            <div class="form-grid cols-3" style="margin-top:12px">
+              <label class="field">
+                <span>直连域名后缀 (direct_domains)</span>
+                <input type="text" id="rt-direct-domains" class="mono" placeholder="cn, localhost">
+              </label>
+              <label class="field">
+                <span>代理域名后缀 (proxy_domains)</span>
+                <input type="text" id="rt-proxy-domains" class="mono" placeholder="openai.com, github.com">
+              </label>
+              <label class="field">
+                <span>拦截域名后缀 (block_domains)</span>
+                <input type="text" id="rt-block-domains" class="mono" placeholder="ad.example.com">
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>规则与 GeoIP 自动更新</h3>
+            </div>
+            <div class="rs-auto-bar" style="margin-bottom:0">
+              <label class="toggle-inline">
+                <input type="checkbox" id="rs-auto-update" checked>
+                <span>定时自动更新规则 &amp; GeoIP</span>
+              </label>
+              <select id="rs-auto-interval" class="policy-select compact-select" title="自动更新周期">
+                <option value="6">每 6 小时</option>
+                <option value="12">每 12 小时</option>
+                <option value="24" selected>每 24 小时（推荐）</option>
+                <option value="72">每 3 天</option>
+                <option value="168">每 7 天</option>
+              </select>
+              <span class="muted mono rs-auto-meta" id="rs-auto-meta">GeoIP: - · 下次自动更新: -</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3>均衡器实时评分</h3></div>
+            <div id="balancer-scores" class="scores-grid">
+              <span class="muted">启动核心后显示各节点健康度、SRTT、丢包与综合评分</span>
+            </div>
+          </div>
         </div>
 
         <!-- Subtab: General -->
