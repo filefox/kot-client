@@ -174,16 +174,8 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (${{ matrix.arch }})
+    name: Build macOS (arm64 & amd64)
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            rust_target: aarch64-apple-darwin
-          - arch: amd64
-            rust_target: x86_64-apple-darwin
     runs-on: macos-latest
     steps:
       - name: Checkout kot-client
@@ -212,16 +204,16 @@ jobs:
           cache: npm
           cache-dependency-path: kot-client/package-lock.json
 
-      - name: Setup Rust
+      - name: Setup Rust (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: kot-client/src-tauri
-          key: macos-${{ matrix.arch }}
+          key: macos-all
 
       - name: Sync version into manifests
         working-directory: kot-client
@@ -245,21 +237,21 @@ jobs:
         working-directory: kot-client
         run: npm ci
 
-      - name: Build macOS .app.tar.gz and .dmg
+      - name: Build macOS arm64 & amd64 (.app.tar.gz and .dmg)
         working-directory: kot-client
         env:
-          ARCH: ${{ matrix.arch }}
           KOT_DIR: ${{ github.workspace }}/proxy
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           chmod +x scripts/build-core.sh scripts/build-macos.sh
-          bash scripts/build-macos.sh
+          ARCH=arm64 bash scripts/build-macos.sh
+          ARCH=amd64 bash scripts/build-macos.sh
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-darwin-${{ matrix.arch }}
-          path: kot-client/dist/kot-client-*-darwin-${{ matrix.arch }}.*
+          name: dist-darwin-all
+          path: kot-client/dist/kot-client-*-darwin-*.*
           if-no-files-found: error
 
   build-linux:
