@@ -76,6 +76,13 @@ func NewControlServer(dataDir, listen, token, version string, logs *LogBuffer, s
 		kotExists: exists,
 		latencies: make(map[string]PingResult),
 	}
+	if ensureSeededRuleSets(dataDir, cs.settings.RuleSubscriptions) {
+		_ = SaveAppSettings(dataDir, cs.settings)
+		if exists {
+			cs.syncRuleSetsFromSubscriptions(&cs.kotCfg, cs.settings.RuleSubscriptions)
+			_, _ = SaveKotConfig(cs.settings.KotConfigPath, cs.kotCfg)
+		}
+	}
 	if sup != nil {
 		sup.SetOnRawPrivCached(func(avail bool, reason string) {
 			cs.mu.Lock()
@@ -1723,7 +1730,15 @@ func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Re
 	usedURL := ""
 	rawText := body.Text
 	if strings.TrimSpace(rawText) == "" && sourceURL != "" {
-		data, actual, err := fetchRemoteRules(r.Context(), sourceURL)
+		proxyAddr := ""
+		if s.sup != nil && s.sup.Status(s.Settings().KotBinaryPath).State == StateRunning {
+			curCfg, _ := s.KotConfig()
+			proxyAddr = s.sup.ActualMixedListen(curCfg.Mixed.Listen)
+			if host, port, err := net.SplitHostPort(proxyAddr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+				proxyAddr = net.JoinHostPort("127.0.0.1", port)
+			}
+		}
+		data, actual, err := fetchRemoteRulesWithProxy(r.Context(), sourceURL, proxyAddr)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err.Error())
 			return
@@ -1745,10 +1760,7 @@ func (s *ControlServer) handleImportClashRules(w http.ResponseWriter, r *http.Re
 	for _, ep := range kc.Endpoints {
 		epNames[strings.ToLower(ep.Name)] = ep.Name
 	}
-	fallback := strings.ToUpper(strings.TrimSpace(body.DefaultAction))
-	if fallback != "DIRECT" && fallback != "BLOCK" {
-		fallback = "PROXY"
-	}
+	fallback := normalizeRoutingAction(body.DefaultAction)
 
 	targetMode := strings.ToLower(strings.TrimSpace(body.Target))
 	if targetMode == "" {

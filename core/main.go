@@ -143,6 +143,7 @@ func main() {
 	logs.Add("kotctl", fmt.Sprintf("%s ready on http://%s (data=%s)", verStr, srv.Addr().String(), *dataDir))
 
 	updater.StartBackground(ctx)
+	srv.StartRuleAutoUpdater(ctx)
 
 	if tunBridge != nil {
 		if err := tunBridge.StartListener(ctx); err != nil {

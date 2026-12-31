@@ -571,7 +571,13 @@ func (s *Supervisor) prepareRuntimeConfig(cfg KotConfig, settings AppSettings, r
 		return "", 0, errors.New("没有启用的节点，请先在「节点」页启用至少一个节点")
 	}
 	rt := cfg
-	rt.Endpoints = selected
+	rt.Endpoints = make([]EndpointConfig, len(selected))
+	copy(rt.Endpoints, selected)
+	for i := range rt.Endpoints {
+		if grp := strings.TrimSpace(settings.NodeGroups[rt.Endpoints[i].Name]); grp != "" {
+			rt.Endpoints[i].Group = grp
+		}
+	}
 	if single {
 		rt.Routing.Balancer = "fallback"
 	}
@@ -943,6 +949,7 @@ func (s *Supervisor) HotReload(settings AppSettings) error {
 	cmd := s.cmd
 	st := s.state
 	asRoot := s.asRoot
+	prov := s.actualProviderListen
 	s.mu.RUnlock()
 	if st != StateRunning || cmd == nil || cmd.Process == nil {
 		return nil
@@ -952,13 +959,43 @@ func (s *Supervisor) HotReload(settings AppSettings) error {
 		if _, _, rerr := s.prepareRuntimeConfig(cfg, settings, false); rerr != nil {
 			return rerr
 		}
+		if prov == "" {
+			prov = cfg.ClashProvider.Listen
+		}
 	}
-	// On Unix/non-root, SIGHUP triggers kot v3.0.0 zero-downtime hot reload!
+	// Prefer zero-downtime loopback HTTP POST /reload (works on Windows, Linux,
+	// macOS, and Android without dropping active WebSockets or re-applying firewall).
+	if prov != "" && s.tryHTTPReload(prov) {
+		s.logs.Add("kotctl", "sent zero-downtime HTTP hot-reload to kot")
+		return nil
+	}
+	// Fallback on Unix/non-root: SIGHUP triggers kot v3.0.0 zero-downtime hot reload.
 	if !asRoot && SignalReload(cmd.Process) {
 		s.logs.Add("kotctl", "sent SIGHUP hot-reload to kot")
 		return nil
 	}
 	return s.Restart(settings)
+}
+
+func (s *Supervisor) tryHTTPReload(providerListen string) bool {
+	addr := strings.TrimSpace(providerListen)
+	if addr == "" {
+		return false
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/reload", nil)
+	if err != nil {
+		return false
+	}
+	cli := &http.Client{Timeout: 2500 * time.Millisecond}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
 func (s *Supervisor) Stop() error {

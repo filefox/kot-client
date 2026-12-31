@@ -159,6 +159,7 @@
     const [t, sub] = titles[tab] || titles.dashboard;
     $("page-title").textContent = t;
     $("page-subtitle").textContent = sub;
+    document.querySelector(".main")?.scrollTo({ top: 0, behavior: "instant" });
     if (tab === "nodes" || tab === "routing" || tab === "settings") {
       loadConfig();
       if (tab === "settings") loadInterfaces();
@@ -734,8 +735,113 @@
     } catch {}
   }
 
+  // Policy Target Helpers (Clash-Verge-style: PROXY / DIRECT / BLOCK / PROXY:@group / PROXY:<node>)
+  function normalizePolicyValue(raw) {
+    const s = String(raw || "PROXY").trim();
+    const up = s.toUpperCase();
+    if (up === "DIRECT") return "DIRECT";
+    if (up === "BLOCK" || up === "REJECT") return "BLOCK";
+    if (up === "PROXY" || !s) return "PROXY";
+    if (up.startsWith("PROXY:")) {
+      const target = s.slice(6).trim();
+      return target ? `PROXY:${target}` : "PROXY";
+    }
+    return "PROXY";
+  }
+
+  function policyClass(act) {
+    const v = normalizePolicyValue(act);
+    if (v === "DIRECT") return "ok";
+    if (v === "BLOCK") return "err";
+    if (v.startsWith("PROXY:")) return "accent";
+    return "warn";
+  }
+
+  function formatPolicyLabel(act) {
+    const v = normalizePolicyValue(act);
+    if (v === "DIRECT") return "直连 (DIRECT)";
+    if (v === "BLOCK") return "拦截 (BLOCK)";
+    if (v === "PROXY") return "自动优选 (PROXY)";
+    const target = v.slice(6);
+    if (target.startsWith("@")) return `分组 ${target}`;
+    return `节点 ${target}`;
+  }
+
+  function collectNodePolicyTargets() {
+    const eps = kotCfg?.endpoints || state?.endpoints || [];
+    const groupsMap = state?.settings?.node_groups || {};
+    const disabledMap = state?.settings?.disabled_nodes || {};
+    const groupCounts = new Map();
+    const enabledNodes = [];
+    const disabledNodes = [];
+    for (const ep of eps) {
+      const name = ep.name;
+      if (!name) continue;
+      const grp = String(groupsMap[name] || ep.group || "").trim();
+      const isDisabled = !!disabledMap[name];
+      if (!isDisabled) {
+        enabledNodes.push({ name, grp });
+        if (grp) groupCounts.set(grp, (groupCounts.get(grp) || 0) + 1);
+      } else {
+        disabledNodes.push({ name, grp });
+      }
+    }
+    const groups = Array.from(groupCounts.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    return { groups, enabledNodes, disabledNodes };
+  }
+
+  function buildPolicyOptionsHtml(selectedRaw) {
+    const selected = normalizePolicyValue(selectedRaw);
+    const { groups, enabledNodes, disabledNodes } = collectNodePolicyTargets();
+    const seen = new Set(["PROXY", "DIRECT", "BLOCK"]);
+    const opt = (val, label) => `<option value="${esc(val)}"${val === selected ? " selected" : ""}>${esc(label)}</option>`;
+    let html = [
+      opt("PROXY", "🌐 自动优选 (PROXY)"),
+      opt("DIRECT", "⚡ 直连 (DIRECT)"),
+      opt("BLOCK", "🚫 拦截 (BLOCK)"),
+    ].join("");
+    if (groups.length) {
+      html += `<optgroup label="地区分组（组内自动优选）">` + groups.map(([g, cnt]) => {
+        const val = `PROXY:@${g}`;
+        seen.add(val);
+        return opt(val, `📁 分组 @${g} (${cnt} 节点)`);
+      }).join("") + `</optgroup>`;
+    }
+    if (enabledNodes.length) {
+      html += `<optgroup label="指定节点（故障自动回退）">` + enabledNodes.map(({ name, grp }) => {
+        const val = `PROXY:${name}`;
+        seen.add(val);
+        return opt(val, `🔹 ${name}${grp ? ` [${grp}]` : ""}`);
+      }).join("") + `</optgroup>`;
+    }
+    if (disabledNodes.length) {
+      const matchedDisabled = disabledNodes.filter(({ name }) => `PROXY:${name}` === selected);
+      if (matchedDisabled.length) {
+        html += `<optgroup label="已禁用节点">` + matchedDisabled.map(({ name, grp }) => {
+          const val = `PROXY:${name}`;
+          seen.add(val);
+          return opt(val, `⚠️ ${name}${grp ? ` [${grp}]` : ""} (已禁用)`);
+        }).join("") + `</optgroup>`;
+      }
+    }
+    if (!seen.has(selected)) {
+      html += `<optgroup label="当前自定义">` + opt(selected, `🎯 ${selected}`) + `</optgroup>`;
+    }
+    return html;
+  }
+
+  function refreshPolicyDropdowns() {
+    ["qr-act", "clash-default-action"].forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      const cur = el.value || "PROXY";
+      el.innerHTML = buildPolicyOptionsHtml(cur);
+    });
+  }
+
   // Structured Rules Table
   function renderRulesTable() {
+    refreshPolicyDropdowns();
     const rules = (kotCfg?.routing?.rules || []).slice();
     const kw = ($("rule-search")?.value || "").trim().toLowerCase();
     $("rt-total-badge").textContent = String(rules.length);
@@ -750,11 +856,11 @@
       const typ = parts[0] || "-";
       const val = typ.toUpperCase() === "MATCH" ? "*" : (parts[1] || "-");
       const act = typ.toUpperCase() === "MATCH" ? (parts[1] || "-") : (parts[2] || "-");
-      const actCls = act.toUpperCase() === "DIRECT" ? "ok" : (act.toUpperCase() === "BLOCK" || act.toUpperCase() === "REJECT" ? "err" : "warn");
+      const actCls = policyClass(act);
       return `<tr>
         <td><span class="badge-mini mono">${esc(typ)}</span></td>
         <td class="mono">${esc(val)}</td>
-        <td><span class="pill ${actCls} mono">${esc(act)}</span></td>
+        <td><span class="pill ${actCls} mono" title="${esc(act)}">${esc(formatPolicyLabel(act))}</span></td>
         <td style="text-align:right"><button class="btn btn-ghost btn-sm" data-del-rule="${i}">删除</button></td>
       </tr>`;
     }).join("");
@@ -873,45 +979,104 @@
     } catch {}
   }
 
-  // Open-source Clash Rule Subscriptions (default: Loyalsoldier/clash-rules)
+  // Clash-Verge-Style Category Rule Subscriptions (MetaCubeX AI + blackmatrix7 Streaming + Loyalsoldier CN)
   let ruleSubs = [];
   let ruleSubsBusy = false;
+  let ruleSubCatFilter = "all";
+
+  if ($("rs-cat-filter")) {
+    $("rs-cat-filter").querySelectorAll("[data-rs-cat]").forEach((btn) => {
+      btn.onclick = () => {
+        ruleSubCatFilter = btn.dataset.rsCat || "all";
+        $("rs-cat-filter").querySelectorAll("[data-rs-cat]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderRuleSubs();
+      };
+    });
+  }
+
+  function applyRuleSubMeta(d) {
+    if (!d) return;
+    ruleSubs = d.subscriptions || [];
+    $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+    if ($("rs-auto-update") && d.auto_update_rules !== undefined) {
+      $("rs-auto-update").checked = !!d.auto_update_rules;
+    }
+    if ($("rs-auto-interval") && d.rule_update_interval_hours) {
+      const iv = String(d.rule_update_interval_hours);
+      if (Array.from($("rs-auto-interval").options).some((o) => o.value === iv)) {
+        $("rs-auto-interval").value = iv;
+      }
+    }
+    if ($("rs-auto-meta")) {
+      const geoInfo = d.geoip_last_updated
+        ? `GeoIP 已更新 (${d.geoip_last_updated})`
+        : `GeoIP ${d.geoip_count || 0} 项启用（内置库）`;
+      const autoInfo = d.auto_update_rules
+        ? `下次自动更新: ${d.rules_next_auto_update || "启动后检查"}`
+        : "自动更新已关闭";
+      const lastInfo = d.rules_last_auto_update ? ` · 上次: ${d.rules_last_auto_update}` : "";
+      $("rs-auto-meta").textContent = `${geoInfo} · ${autoInfo}${lastInfo}`;
+    }
+  }
 
   async function loadRuleSubscriptions() {
     try {
       const d = await api("/api/rules/subscriptions");
-      ruleSubs = d.subscriptions || [];
-      $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+      applyRuleSubMeta(d);
       renderRuleSubs();
     } catch {}
+  }
+
+  function inferSubCategory(sub) {
+    if (sub.category) return sub.category;
+    const t = String(sub.tag || "").toLowerCase();
+    if (t === "ai" || t.includes("openai") || t.includes("claude") || t.includes("gemini")) return "ai";
+    if (["youtube", "netflix", "disney", "tiktok", "spotify", "streaming", "bilibili", "bahamut"].includes(t)) return "streaming";
+    if (t.startsWith("geoip") || t === "cncidr" || t === "lancidr") return "geoip";
+    if (["telegram", "github", "google", "microsoft", "apple"].includes(t)) return "service";
+    if (["reject", "private", "direct", "proxy"].includes(t)) return "base";
+    return "custom";
   }
 
   function renderRuleSubs() {
     const tb = $("rule-subs-body");
     if (!tb) return;
+    refreshPolicyDropdowns();
     if (!ruleSubs.length) {
-      tb.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无规则集订阅，点击「恢复默认」加载 Loyalsoldier/clash-rules 或「从 GitHub 添加」</td></tr>`;
+      tb.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无分流规则库，点击「恢复默认规则库」一键加载 AI / 流媒体 / 大陆全量分流库</td></tr>`;
       return;
     }
-    tb.innerHTML = ruleSubs.map((sub, i) => {
-      const act = String(sub.action || "PROXY").toUpperCase();
-      const actCls = act === "DIRECT" ? "ok" : (act === "BLOCK" ? "err" : "warn");
+    const items = ruleSubs.map((sub, i) => ({ sub, i, cat: inferSubCategory(sub) }))
+      .filter(({ cat }) => ruleSubCatFilter === "all" || cat === ruleSubCatFilter);
+    if (!items.length) {
+      tb.innerHTML = `<tr><td colspan="5" class="empty-cell">该分类下暂无规则集</td></tr>`;
+      return;
+    }
+    tb.innerHTML = items.map(({ sub, i }) => {
+      const act = normalizePolicyValue(sub.action || "PROXY");
+      const actCls = policyClass(act);
+      const isSeed = sub.last_updated === "内置精简库";
       const statusHtml = sub.last_error
         ? `<span class="pill err">失败</span><span class="sub-err" title="${esc(sub.last_error)}">${esc(sub.last_error)}</span>`
         : sub.entry_count
-          ? `<span class="pill ok mono">${sub.entry_count.toLocaleString()} 条</span><span class="sub-url">${esc(sub.last_updated || "")}</span>`
+          ? `<span class="pill ${isSeed ? "" : "ok"} mono">${sub.entry_count.toLocaleString()} 条</span><span class="sub-url">${esc(sub.last_updated || "")}</span>`
           : `<span class="pill">未拉取</span>`;
+      const iconPrefix = sub.icon ? `<span class="rs-icon">${esc(sub.icon)}</span>` : "";
       return `<tr>
         <td><input type="checkbox" data-rs-toggle="${i}" ${sub.enabled ? "checked" : ""}></td>
         <td>
-          <strong>${esc(sub.name || sub.tag)}</strong>
+          ${iconPrefix}<strong>${esc(sub.name || sub.tag)}</strong>
           <span class="badge-mini mono" style="margin-left:5px">${esc(sub.tag)}</span>
           <span class="sub-url mono" title="${esc(sub.url)}">${esc(sub.url)}</span>
         </td>
-        <td><span class="pill ${actCls} mono">${esc(act)}</span></td>
+        <td>
+          <select class="policy-select policy-${actCls}" data-rs-act="${i}" title="选择该分类使用的节点、分组或直连/拦截">${buildPolicyOptionsHtml(act)}</select>
+        </td>
         <td>${statusHtml}</td>
         <td style="text-align:right">
           <div class="row-actions">
+            <button class="btn btn-ghost btn-sm" data-rs-up="${i}" title="上移优先级" ${i === 0 ? "disabled" : ""}>↑</button>
+            <button class="btn btn-ghost btn-sm" data-rs-down="${i}" title="下移优先级" ${i === ruleSubs.length - 1 ? "disabled" : ""}>↓</button>
             <button class="btn btn-secondary btn-sm" data-rs-upd="${esc(sub.tag)}" ${ruleSubsBusy ? "disabled" : ""}>更新</button>
             <button class="btn btn-ghost btn-sm" data-rs-del="${i}" ${ruleSubsBusy ? "disabled" : ""}>删除</button>
           </div>
@@ -922,6 +1087,23 @@
       ruleSubs[Number(el.dataset.rsToggle)].enabled = el.checked;
       await saveRuleSubs();
     });
+    tb.querySelectorAll("[data-rs-act]").forEach((el) => el.onchange = async () => {
+      const idx = Number(el.dataset.rsAct);
+      ruleSubs[idx].action = el.value;
+      await saveRuleSubs(false, `${ruleSubs[idx].name || ruleSubs[idx].tag} → ${formatPolicyLabel(el.value)}`);
+    });
+    tb.querySelectorAll("[data-rs-up]").forEach((el) => el.onclick = async () => {
+      const idx = Number(el.dataset.rsUp);
+      if (idx <= 0) return;
+      [ruleSubs[idx - 1], ruleSubs[idx]] = [ruleSubs[idx], ruleSubs[idx - 1]];
+      await saveRuleSubs(false, "已调整规则优先级");
+    });
+    tb.querySelectorAll("[data-rs-down]").forEach((el) => el.onclick = async () => {
+      const idx = Number(el.dataset.rsDown);
+      if (idx >= ruleSubs.length - 1) return;
+      [ruleSubs[idx + 1], ruleSubs[idx]] = [ruleSubs[idx], ruleSubs[idx + 1]];
+      await saveRuleSubs(false, "已调整规则优先级");
+    });
     tb.querySelectorAll("[data-rs-del]").forEach((el) => el.onclick = async () => {
       const idx = Number(el.dataset.rsDel);
       if (!confirm(`确定删除规则集订阅 ${ruleSubs[idx]?.tag}？`)) return;
@@ -931,49 +1113,73 @@
     tb.querySelectorAll("[data-rs-upd]").forEach((el) => el.onclick = () => updateRuleSubs(el.dataset.rsUpd));
   }
 
-  async function saveRuleSubs(resetDefault = false) {
+  async function saveRuleSubs(resetDefault = false, customToast = "") {
     try {
       const d = await api("/api/rules/subscriptions", {
         method: "PUT",
         body: resetDefault ? { reset_default: true } : { subscriptions: ruleSubs },
       });
-      ruleSubs = d.subscriptions || [];
-      $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+      applyRuleSubMeta(d);
       renderRuleSubs();
-      toast(resetDefault ? "已恢复 Loyalsoldier/clash-rules 默认订阅" : "规则集订阅已更新");
+      toast(customToast || (resetDefault ? "已恢复默认全量规则库（含 AI / 流媒体 / GeoIP）" : "分流策略已保存并热重载生效"));
       loadConfig();
     } catch (err) { toast(err.message, "err"); }
   }
 
-  async function updateRuleSubs(tag = "") {
+  async function saveRuleAutoPrefs() {
+    try {
+      const d = await api("/api/rules/subscriptions", {
+        method: "PUT",
+        body: {
+          auto_update_rules: !!$("rs-auto-update")?.checked,
+          rule_update_interval_hours: Number($("rs-auto-interval")?.value || 24),
+        },
+      });
+      applyRuleSubMeta(d);
+      toast(d.auto_update_rules ? `已开启定时自动更新（每 ${d.rule_update_interval_hours} 小时）` : "已关闭规则定时自动更新");
+    } catch (err) { toast(err.message, "err"); }
+  }
+  if ($("rs-auto-update")) $("rs-auto-update").onchange = saveRuleAutoPrefs;
+  if ($("rs-auto-interval")) $("rs-auto-interval").onchange = saveRuleAutoPrefs;
+
+  async function updateRuleSubs(tag = "", category = "") {
     if (ruleSubsBusy) return;
     ruleSubsBusy = true;
-    const btn = $("btn-rs-update-all");
-    const oldText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = tag ? `正在更新 ${tag}...` : "正在从 GitHub 拉取...";
+    const btn = category === "geoip" ? $("btn-rs-update-geoip") : $("btn-rs-update-all");
+    const oldText = btn ? btn.textContent : "";
+    if ($("btn-rs-update-all")) $("btn-rs-update-all").disabled = true;
+    if ($("btn-rs-update-geoip")) $("btn-rs-update-geoip").disabled = true;
+    if (btn) {
+      btn.textContent = tag ? `正在更新 ${tag}...` : (category === "geoip" ? "正在更新 GeoIP..." : "正在从 GitHub 拉取全量规则...");
+    }
     renderRuleSubs();
     try {
-      const d = await api("/api/rules/subscriptions/update", { method: "POST", body: tag ? { tag } : {} });
-      ruleSubs = d.subscriptions || [];
-      $("rs-active-badge").textContent = `${d.active_rulesets || 0}/${ruleSubs.filter((x) => x.enabled).length}`;
+      const payload = {};
+      if (tag) payload.tag = tag;
+      else if (category) payload.category = category;
+      const d = await api("/api/rules/subscriptions/update", { method: "POST", body: payload });
+      applyRuleSubMeta(d);
       const failMsg = (d.failed || []).length ? `，失败 ${d.failed.length} 项` : "";
-      toast(`已更新 ${d.updated} 个规则集${failMsg}`, (d.failed || []).length && !d.updated ? "err" : "ok");
+      const label = category === "geoip" ? "个 GeoIP 库" : "个规则集";
+      toast(`已更新 ${d.updated} ${label}${failMsg}`, (d.failed || []).length && !d.updated ? "err" : "ok");
       loadConfig();
     } catch (err) {
       toast(err.message, "err");
     } finally {
       ruleSubsBusy = false;
-      btn.disabled = false;
-      btn.textContent = oldText;
+      if ($("btn-rs-update-all")) $("btn-rs-update-all").disabled = false;
+      if ($("btn-rs-update-geoip")) $("btn-rs-update-geoip").disabled = false;
+      if (btn) btn.textContent = oldText;
       renderRuleSubs();
     }
   }
-  $("btn-rs-update-all").onclick = () => updateRuleSubs("");
+  $("btn-rs-update-all").onclick = () => updateRuleSubs("", "");
+  if ($("btn-rs-update-geoip")) $("btn-rs-update-geoip").onclick = () => updateRuleSubs("", "geoip");
   $("btn-rs-reset").onclick = () => {
-    if (confirm("恢复为默认的 Loyalsoldier/clash-rules 6 项订阅？")) saveRuleSubs(true);
+    if (confirm("恢复为默认全量分流规则库（含 AI / 流媒体 / GeoIP / 常用服务 / 大陆直连）？")) saveRuleSubs(true);
   };
   $("btn-rs-add-gh").onclick = () => {
+    refreshPolicyDropdowns();
     $("clash-modal").classList.remove("hidden");
     $("clash-url").focus();
   };

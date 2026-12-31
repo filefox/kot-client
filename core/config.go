@@ -455,6 +455,7 @@ type ClashProviderConfig struct {
 
 type EndpointConfig struct {
 	Name        string              `yaml:"name" json:"name"`
+	Group       string              `yaml:"group,omitempty" json:"group,omitempty"`
 	ServerAddr  string              `yaml:"server_addr" json:"server_addr"`
 	ServerPorts []string            `yaml:"server_ports,omitempty" json:"server_ports,omitempty"`
 	PSK         string              `yaml:"psk,omitempty" json:"psk,omitempty"`
@@ -501,8 +502,10 @@ type ForwardInbound struct {
 type RuleSubscription struct {
 	Tag          string `json:"tag"`
 	Name         string `json:"name,omitempty"`
+	Category     string `json:"category,omitempty"` // ai | streaming | service | base | custom
+	Icon         string `json:"icon,omitempty"`
 	URL          string `json:"url"`
-	Action       string `json:"action"` // DIRECT | PROXY | BLOCK | PROXY:<name>
+	Action       string `json:"action"` // DIRECT | PROXY | BLOCK | PROXY:<name> | PROXY:@<group>
 	Enabled      bool   `json:"enabled"`
 	EntryCount   int    `json:"entry_count,omitempty"`
 	LastUpdated  string `json:"last_updated,omitempty"`
@@ -510,19 +513,25 @@ type RuleSubscription struct {
 	DefaultBuilt bool   `json:"is_default,omitempty"`
 }
 
+const currentRuleCatalogVersion = 3
+
 // AppSettings stores UI & platform preferences separate from kot's client.yaml.
 type AppSettings struct {
-	KotBinaryPath       string             `json:"kot_binary_path"`
-	KotConfigPath       string             `json:"kot_config_path"`
-	AutoStartCore       bool               `json:"auto_start_core"`
-	UserStoppedCore     bool               `json:"user_stopped_core,omitempty"`
-	AllowLAN            bool               `json:"allow_lan"`
-	DelayTestURL        string             `json:"delay_test_url"`
-	NodeGroups          map[string]string  `json:"node_groups,omitempty"`
-	ActiveNode          string             `json:"active_node,omitempty"`
-	DisabledNodes       map[string]bool    `json:"disabled_nodes,omitempty"`
-	SingleActiveMode    *bool              `json:"single_active_mode,omitempty"`
-	RuleSubscriptions   []RuleSubscription `json:"rule_subscriptions,omitempty"`
+	KotBinaryPath           string             `json:"kot_binary_path"`
+	KotConfigPath           string             `json:"kot_config_path"`
+	AutoStartCore           bool               `json:"auto_start_core"`
+	UserStoppedCore         bool               `json:"user_stopped_core,omitempty"`
+	AllowLAN                bool               `json:"allow_lan"`
+	DelayTestURL            string             `json:"delay_test_url"`
+	NodeGroups              map[string]string  `json:"node_groups,omitempty"`
+	ActiveNode              string             `json:"active_node,omitempty"`
+	DisabledNodes           map[string]bool    `json:"disabled_nodes,omitempty"`
+	SingleActiveMode        *bool              `json:"single_active_mode,omitempty"`
+	RuleCatalogVersion      int                `json:"rule_catalog_version,omitempty"`
+	RuleSubscriptions       []RuleSubscription `json:"rule_subscriptions,omitempty"`
+	AutoUpdateRules         *bool              `json:"auto_update_rules,omitempty"`
+	RuleUpdateIntervalHours int                `json:"rule_update_interval_hours,omitempty"`
+	RulesLastAutoUpdate     string             `json:"rules_last_auto_update,omitempty"`
 	AndroidProxyMode    string             `json:"android_proxy_mode"` // vpn | proxy
 	AndroidUseRoot      bool               `json:"android_use_root"`
 	AndroidPerAppMode   string             `json:"android_per_app_mode"` // all | allow | bypass
@@ -573,16 +582,40 @@ func (s AppSettings) IsNodeEnabled(name string) bool {
 	return !s.DisabledNodes[name]
 }
 
+func (s AppSettings) IsAutoUpdateRulesEnabled() bool {
+	if s.AutoUpdateRules == nil {
+		return true
+	}
+	return *s.AutoUpdateRules
+}
+
+func (s AppSettings) EffectiveRuleUpdateIntervalHours() int {
+	h := s.RuleUpdateIntervalHours
+	if h <= 0 {
+		return 24
+	}
+	if h < 1 {
+		return 1
+	}
+	if h > 720 {
+		return 720
+	}
+	return h
+}
+
 func DefaultAppSettings(dataDir string) AppSettings {
 	singleDef := runtime.GOOS == "android" || runtime.GOOS == "ios"
 	return AppSettings{
-		KotConfigPath:     filepath.Join(dataDir, "client.yaml"),
-		AutoStartCore:     false,
-		DelayTestURL:      "http://cp.cloudflare.com/generate_204",
-		NodeGroups:        map[string]string{},
-		DisabledNodes:     map[string]bool{},
-		SingleActiveMode:  &singleDef,
-		RuleSubscriptions: DefaultRuleSubscriptions(),
+		KotConfigPath:           filepath.Join(dataDir, "client.yaml"),
+		AutoStartCore:           false,
+		DelayTestURL:            "http://cp.cloudflare.com/generate_204",
+		NodeGroups:              map[string]string{},
+		DisabledNodes:           map[string]bool{},
+		SingleActiveMode:        &singleDef,
+		RuleCatalogVersion:      currentRuleCatalogVersion,
+		RuleSubscriptions:       DefaultRuleSubscriptions(),
+		AutoUpdateRules:         boolPtr(true),
+		RuleUpdateIntervalHours: 24,
 		AndroidProxyMode:  "vpn",
 		AndroidUseRoot:    false,
 		AndroidPerAppMode: "all",
@@ -615,7 +648,15 @@ func (s *AppSettings) Normalize(dataDir string) {
 	}
 	if s.RuleSubscriptions == nil {
 		s.RuleSubscriptions = DefaultRuleSubscriptions()
+		s.RuleCatalogVersion = currentRuleCatalogVersion
+	} else if s.RuleCatalogVersion < currentRuleCatalogVersion {
+		s.RuleSubscriptions = mergeDefaultRuleCatalog(s.RuleSubscriptions)
+		s.RuleCatalogVersion = currentRuleCatalogVersion
 	}
+	if s.AutoUpdateRules == nil {
+		s.AutoUpdateRules = boolPtr(true)
+	}
+	s.RuleUpdateIntervalHours = s.EffectiveRuleUpdateIntervalHours()
 	switch s.AndroidProxyMode {
 	case "vpn", "proxy":
 	default:

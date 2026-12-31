@@ -81,7 +81,7 @@
             <input type="checkbox" id="top-sysproxy">
             <span>系统代理</span>
           </label>
-          <button class="icon-btn" id="btn-theme-top" title="主题：跟随系统（点击切换）">
+          <button class="icon-btn mobile-only" id="btn-theme-top" title="主题：跟随系统（点击切换）">
             <span id="theme-icon-top" class="theme-icon">◐</span>
           </button>
           <button class="btn btn-primary" id="btn-start-stop">
@@ -299,18 +299,42 @@
         <div class="card">
           <div class="card-head">
             <div>
-              <h3>开源规则集订阅 <span class="nav-badge mono" id="rs-active-badge">0</span></h3>
-              <p class="card-desc">默认预置 <b>Loyalsoldier/clash-rules</b>（GitHub 29.9k+ ⭐ 最受欢迎开源分流规则，编译为高速 Trie，支持 jsDelivr 自动回退）</p>
+              <h3>分类分流策略 · GeoIP &amp; 开源规则库 <span class="nav-badge mono" id="rs-active-badge">0</span></h3>
+              <p class="card-desc">参考 Clash Verge，默认集成 <b>MetaCubeX (AI / GeoIP) · blackmatrix7 (流媒体/服务) · Loyalsoldier (大陆/广告)</b> 全量库，支持按分类选节点/分组、原生 `.srs`、GeoIP 独立更新及定时自动更新</p>
             </div>
             <div class="head-actions">
-              <button class="btn btn-ghost btn-sm" id="btn-rs-reset">恢复默认</button>
-              <button class="btn btn-secondary btn-sm" id="btn-rs-add-gh">从 GitHub 添加</button>
+              <button class="btn btn-ghost btn-sm" id="btn-rs-reset">恢复默认规则库</button>
+              <button class="btn btn-secondary btn-sm" id="btn-rs-update-geoip">🌍 更新 GeoIP</button>
+              <button class="btn btn-secondary btn-sm" id="btn-rs-add-gh">添加规则集</button>
               <button class="btn btn-primary btn-sm" id="btn-rs-update-all">一键拉取 / 更新全部</button>
             </div>
           </div>
+          <div class="rs-auto-bar">
+            <label class="toggle-inline">
+              <input type="checkbox" id="rs-auto-update" checked>
+              <span>定时自动更新规则 &amp; GeoIP</span>
+            </label>
+            <select id="rs-auto-interval" class="policy-select compact-select" title="自动更新周期">
+              <option value="6">每 6 小时</option>
+              <option value="12">每 12 小时</option>
+              <option value="24" selected>每 24 小时（推荐）</option>
+              <option value="72">每 3 天</option>
+              <option value="168">每 7 天</option>
+            </select>
+            <span class="muted mono rs-auto-meta" id="rs-auto-meta">GeoIP: - · 下次自动更新: -</span>
+          </div>
+          <div class="chip-bar rs-filter-bar" id="rs-cat-filter">
+            <button type="button" class="chip active" data-rs-cat="all">全部</button>
+            <button type="button" class="chip" data-rs-cat="ai">🤖 AI 服务</button>
+            <button type="button" class="chip" data-rs-cat="streaming">🎬 流媒体</button>
+            <button type="button" class="chip" data-rs-cat="geoip">🌍 GeoIP</button>
+            <button type="button" class="chip" data-rs-cat="service">🧰 常用服务</button>
+            <button type="button" class="chip" data-rs-cat="base">🌐 基础分流</button>
+            <button type="button" class="chip" data-rs-cat="custom">⭐ 自定义</button>
+          </div>
           <div class="table-wrap">
             <table class="table">
-              <thead><tr><th>启用</th><th>规则集</th><th>动作</th><th>状态 / 条目</th><th style="text-align:right">操作</th></tr></thead>
+              <thead><tr><th>启用</th><th>分流分类 / 规则集</th><th>出站策略（节点 / 分组）</th><th>规则状态</th><th style="text-align:right">操作</th></tr></thead>
               <tbody id="rule-subs-body"><tr><td colspan="5" class="empty-cell">加载中...</td></tr></tbody>
             </table>
           </div>
@@ -876,13 +900,21 @@
           <span>GitHub / 远程规则 URL（支持 github.com/blob、raw.githubusercontent.com、jsDelivr，留空则使用本地文件或下方文本）</span>
           <input type="text" id="clash-url" class="mono" placeholder="https://github.com/Loyalsoldier/clash-rules/blob/release/direct.txt">
           <div class="chip-bar" id="clash-preset-bar" style="margin-top:6px">
-            <button type="button" class="chip" data-gh-tag="reject" data-gh-act="BLOCK" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/reject.txt">reject (拦截)</button>
-            <button type="button" class="chip" data-gh-tag="direct" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt">direct (大陆域名)</button>
-            <button type="button" class="chip" data-gh-tag="cncidr" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt">cncidr (大陆IP)</button>
-            <button type="button" class="chip" data-gh-tag="proxy" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt">proxy (代理)</button>
-            <button type="button" class="chip" data-gh-tag="gfw" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt">gfw</button>
-            <button type="button" class="chip" data-gh-tag="apple" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/apple.txt">apple</button>
-            <button type="button" class="chip" data-gh-tag="icloud" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/icloud.txt">icloud</button>
+            <button type="button" class="chip" data-gh-tag="ai" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/category-ai-!cn.list">🤖 AI (ChatGPT/Claude/Gemini)</button>
+            <button type="button" class="chip" data-gh-tag="youtube" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/YouTube/YouTube.list">▶️ YouTube</button>
+            <button type="button" class="chip" data-gh-tag="netflix" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Netflix/Netflix.list">🎬 Netflix</button>
+            <button type="button" class="chip" data-gh-tag="disney" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Disney/Disney.list">🏰 Disney+</button>
+            <button type="button" class="chip" data-gh-tag="tiktok" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/TikTok/TikTok.list">🎵 TikTok</button>
+            <button type="button" class="chip" data-gh-tag="streaming" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/GlobalMedia/GlobalMedia.list">📺 国际流媒体</button>
+            <button type="button" class="chip" data-gh-tag="telegram" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/Telegram/Telegram.list">✈️ Telegram</button>
+            <button type="button" class="chip" data-gh-tag="github" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/blackmatrix7/ios_rule_script/master/rule/Clash/GitHub/GitHub.list">💻 GitHub</button>
+            <button type="button" class="chip" data-gh-tag="reject" data-gh-act="BLOCK" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/reject.txt">🛡️ reject</button>
+            <button type="button" class="chip" data-gh-tag="direct" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt">🇨🇳 direct</button>
+            <button type="button" class="chip" data-gh-tag="cncidr" data-gh-act="DIRECT" data-gh-url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/cn.list">🌍 GeoIP CN</button>
+            <button type="button" class="chip" data-gh-tag="geoip-telegram" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/telegram.list">🌍 GeoIP Telegram</button>
+            <button type="button" class="chip" data-gh-tag="geoip-netflix" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/netflix.list">🌍 GeoIP Netflix</button>
+            <button type="button" class="chip" data-gh-tag="geoip-google" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geoip/google.list">🌍 GeoIP Google</button>
+            <button type="button" class="chip" data-gh-tag="proxy" data-gh-act="PROXY" data-gh-url="https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/proxy.txt">🌐 proxy</button>
           </div>
         </label>
         <label class="field">

@@ -259,8 +259,31 @@ func TestNormalizeRuleURLAndDefaults(t *testing.T) {
 	}
 
 	defs := DefaultRuleSubscriptions()
-	if len(defs) != 6 || defs[0].Tag != "reject" || defs[0].Action != "BLOCK" || defs[len(defs)-1].Tag != "proxy" {
-		t.Fatalf("unexpected default subscriptions: %+v", defs)
+	if len(defs) != 22 || defs[0].Tag != "reject" || defs[0].Action != "BLOCK" || defs[len(defs)-1].Tag != "proxy" {
+		t.Fatalf("unexpected default subscriptions (len=%d): %+v", len(defs), defs)
+	}
+	hasAI, hasYT, hasNF, geoipCnt := false, false, false, 0
+	for _, d := range defs {
+		switch d.Tag {
+		case "ai":
+			hasAI = true
+		case "youtube":
+			hasYT = true
+		case "netflix":
+			hasNF = true
+		}
+		if d.Category == "geoip" {
+			geoipCnt++
+		}
+	}
+	if !hasAI || !hasYT || !hasNF || geoipCnt < 4 {
+		t.Fatalf("expected AI, YouTube, Netflix and >=4 GeoIP items in default catalog, got ai=%v yt=%v nf=%v geoip=%d", hasAI, hasYT, hasNF, geoipCnt)
+	}
+	if got := normalizeRoutingAction("proxy:us-edge-01"); got != "PROXY:us-edge-01" {
+		t.Fatalf("normalizeRoutingAction lost case: %q", got)
+	}
+	if got := normalizeRoutingAction("proxy:@US"); got != "PROXY:@US" {
+		t.Fatalf("normalizeRoutingAction @group failed: %q", got)
 	}
 }
 
@@ -279,7 +302,7 @@ func TestRemoteClashURLImportAndSubscriptionUpdate(t *testing.T) {
 	}
 	h := srv.routes()
 
-	// 1. Default subscriptions should be pre-populated with Loyalsoldier/clash-rules.
+	// 1. Default subscriptions should be pre-populated with Clash-Verge 19-category catalog + built-in seeds.
 	getRec := httptest.NewRecorder()
 	h.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/rules/subscriptions", nil))
 	if getRec.Code != http.StatusOK {
@@ -291,16 +314,16 @@ func TestRemoteClashURLImportAndSubscriptionUpdate(t *testing.T) {
 	if err := json.Unmarshal(getRec.Body.Bytes(), &getRes); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(getRes.Subscriptions) != 6 {
-		t.Fatalf("expected 6 default subscriptions, got %d", len(getRes.Subscriptions))
+	if len(getRes.Subscriptions) != 22 {
+		t.Fatalf("expected 22 default subscriptions, got %d", len(getRes.Subscriptions))
 	}
 
-	// 2. Import remote Clash payload YAML from URL -> compiles into rule_sets + saves subscription.
+	// 2. Import remote Clash payload YAML from URL pinned to a specific node -> compiles into rule_sets + saves subscription.
 	body, _ := json.Marshal(map[string]any{
 		"url":               mock.URL + "/custom-proxy.txt",
 		"target":            "auto",
 		"tag":               "custom-proxy",
-		"default_action":    "PROXY",
+		"default_action":    "PROXY:us-node",
 		"save_subscription": true,
 	})
 	rec := httptest.NewRecorder()
@@ -316,12 +339,58 @@ func TestRemoteClashURLImportAndSubscriptionUpdate(t *testing.T) {
 		t.Fatalf("unexpected import result: %v", res)
 	}
 	kc, _ := srv.KotConfig()
-	if len(kc.Routing.RuleSets) != 1 || kc.Routing.RuleSets[0].Tag != "custom-proxy" {
-		t.Fatalf("expected 1 active ruleset custom-proxy, got %+v", kc.Routing.RuleSets)
+	foundCustom := false
+	for _, rs := range kc.Routing.RuleSets {
+		if rs.Tag == "custom-proxy" && rs.Action == "PROXY:us-node" {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("expected active ruleset custom-proxy with action PROXY:us-node, got %+v", kc.Routing.RuleSets)
 	}
 
-	// 3. Update single subscription via POST /api/rules/subscriptions/update.
-	updBody, _ := json.Marshal(map[string]string{"tag": "custom-proxy"})
+	// 3. Assign per-category node/group via PUT /api/rules/subscriptions and verify preservation.
+	for i := range getRes.Subscriptions {
+		switch getRes.Subscriptions[i].Tag {
+		case "ai":
+			getRes.Subscriptions[i].Action = "PROXY:@US"
+		case "netflix":
+			getRes.Subscriptions[i].Action = "PROXY:jp-node"
+		}
+	}
+	putBody, _ := json.Marshal(map[string]any{"subscriptions": getRes.Subscriptions})
+	putRec := httptest.NewRecorder()
+	h.ServeHTTP(putRec, httptest.NewRequest(http.MethodPut, "/api/rules/subscriptions", bytes.NewReader(putBody)))
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT subscriptions failed (%d): %s", putRec.Code, putRec.Body.String())
+	}
+	kc2, _ := srv.KotConfig()
+	var gotAI, gotNF string
+	for _, rs := range kc2.Routing.RuleSets {
+		if rs.Tag == "ai" {
+			gotAI = rs.Action
+		}
+		if rs.Tag == "netflix" {
+			gotNF = rs.Action
+		}
+	}
+	if gotAI != "PROXY:@US" || gotNF != "PROXY:jp-node" {
+		t.Fatalf("expected ai=PROXY:@US netflix=PROXY:jp-node, got ai=%q netflix=%q", gotAI, gotNF)
+	}
+
+	// 4. Update single subscription via POST /api/rules/subscriptions/update.
+	updBody, _ := json.Marshal(map[string]string{"tag": "ai"})
+	// Re-add custom-proxy for mock HTTP update test
+	getRes.Subscriptions = append(getRes.Subscriptions, RuleSubscription{
+		Tag: "custom-proxy", URL: mock.URL + "/custom-proxy.txt", Action: "PROXY:us-node", Enabled: true,
+	})
+	putBody2, _ := json.Marshal(map[string]any{"subscriptions": getRes.Subscriptions})
+	putRec2 := httptest.NewRecorder()
+	h.ServeHTTP(putRec2, httptest.NewRequest(http.MethodPut, "/api/rules/subscriptions", bytes.NewReader(putBody2)))
+	if putRec2.Code != http.StatusOK {
+		t.Fatalf("PUT subscriptions 2 failed (%d): %s", putRec2.Code, putRec2.Body.String())
+	}
+	updBody, _ = json.Marshal(map[string]string{"tag": "custom-proxy"})
 	updRec := httptest.NewRecorder()
 	h.ServeHTTP(updRec, httptest.NewRequest(http.MethodPost, "/api/rules/subscriptions/update", bytes.NewReader(updBody)))
 	if updRec.Code != http.StatusOK {
@@ -335,6 +404,50 @@ func TestRemoteClashURLImportAndSubscriptionUpdate(t *testing.T) {
 	}
 	if updRes.Updated != 1 {
 		t.Fatalf("expected updated=1, got %+v", updRes)
+	}
+
+	// 5. Verify native .srs binary rule-set ingestion + auto-update schedule helpers.
+	srsMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte{'S', 'R', 'S', 1, 0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01})
+	}))
+	defer srsMock.Close()
+	subsNow := srv.Settings().RuleSubscriptions
+	subsNow = append(subsNow, RuleSubscription{
+		Tag: "geoip-custom-srs", Category: "geoip", URL: srsMock.URL + "/geoip-cn.srs", Action: "DIRECT", Enabled: true,
+	})
+	putSrsBody, _ := json.Marshal(map[string]any{
+		"subscriptions":              subsNow,
+		"auto_update_rules":          true,
+		"rule_update_interval_hours": 12,
+	})
+	putSrsRec := httptest.NewRecorder()
+	h.ServeHTTP(putSrsRec, httptest.NewRequest(http.MethodPut, "/api/rules/subscriptions", bytes.NewReader(putSrsBody)))
+	if putSrsRec.Code != http.StatusOK {
+		t.Fatalf("PUT srs subscription failed (%d): %s", putSrsRec.Code, putSrsRec.Body.String())
+	}
+	updSrsBody, _ := json.Marshal(map[string]string{"tag": "geoip-custom-srs"})
+	updSrsRec := httptest.NewRecorder()
+	h.ServeHTTP(updSrsRec, httptest.NewRequest(http.MethodPost, "/api/rules/subscriptions/update", bytes.NewReader(updSrsBody)))
+	if updSrsRec.Code != http.StatusOK {
+		t.Fatalf("update srs subscription failed (%d): %s", updSrsRec.Code, updSrsRec.Body.String())
+	}
+	if p := resolveCompiledRuleSetPath(dir, "geoip-custom-srs"); !strings.HasSuffix(p, ".srs") {
+		t.Fatalf("expected .srs compiled path, got %q", p)
+	}
+	ds := srv.Settings()
+	if !ds.IsAutoUpdateRulesEnabled() || ds.EffectiveRuleUpdateIntervalHours() != 12 {
+		t.Fatalf("expected auto_update_rules=true interval=12, got enabled=%v iv=%d", ds.IsAutoUpdateRulesEnabled(), ds.EffectiveRuleUpdateIntervalHours())
+	}
+	now := time.Now()
+	ds.RulesLastAutoUpdate = now.Format("2006-01-02 15:04:05")
+	for i := range ds.RuleSubscriptions {
+		ds.RuleSubscriptions[i].LastUpdated = ds.RulesLastAutoUpdate
+	}
+	if shouldRunRuleAutoUpdate(ds, now.Add(2*time.Hour)) {
+		t.Fatalf("should NOT run auto-update 2h after last update when interval=12h")
+	}
+	if !shouldRunRuleAutoUpdate(ds, now.Add(13*time.Hour)) {
+		t.Fatalf("SHOULD run auto-update 13h after last update when interval=12h")
 	}
 }
 
